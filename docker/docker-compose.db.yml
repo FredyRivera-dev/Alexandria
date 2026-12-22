@@ -1,0 +1,27 @@
+name: alexandria-dev-db
+
+services:
+  db:
+    image: postgres:18-alpine
+    container_name: alexandria-dev-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: alexandria
+
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - alexandria-dev-db-data:/var/lib/postgresql
+      - ../db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ../db/roles.sql:/docker-entrypoint-initdb.d/02-roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d alexandria"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  alexandria-dev-db-data:
