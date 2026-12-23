@@ -38,7 +38,7 @@ the existing configuration.
 Options:
   --database-url <url>  Postgres owner connection string (default: DATABASE_URL)
   --model <id>          LLM model for document cards and node summaries
-                        (default: LLM_MODEL; when unset, LLM enrichment is disabled)
+                        (required; default: LLM_MODEL)
   --client <name>       LLM client: OpenAI | OpenAICompatible | Anthropic | Google | Meta
                         (default: LLM_CLIENT or OpenAICompatible)
   --base-url <url>      LLM API base URL (required for OpenAICompatible; default: LLM_BASE_URL)
@@ -47,8 +47,7 @@ Options:
   -h, --help            Show this help
 
 Examples:
-  alexandria indexer up --database-url postgres://postgres:postgres@127.0.0.1:5432/alexandria
-  alexandria indexer up --client OpenAI --model gpt-4o-mini
+  alexandria indexer up --database-url postgres://postgres:postgres@127.0.0.1:5432/alexandria --client OpenAI --model gpt-4o-mini
   alexandria indexer up --model llama3.2 --base-url http://127.0.0.1:11434/v1 --api-key dummy
 
 The remaining settings (OCR, file limits, docsJob dir, ...) come from environment
@@ -185,11 +184,7 @@ export async function runIndexerUp(args: string[]): Promise<number> {
     }
 
     log.success(`HTTP API listening on http://localhost:${running.server.port}`);
-    log.info(
-        `LLM enrichment: ${
-            config.llm ? `${config.llm.client}/${config.llm.model}` : "disabled (fallback cards, no node summaries)"
-        }`,
-    );
+    log.info(`LLM: ${config.llm.client}/${config.llm.model}`);
     log.info(`Hosted OCR: ${config.ocr ? `enabled (${config.ocr.parseMode})` : "disabled"}`);
     log.info(`docsJob: ${config.docsJobDir}`);
     log.info("Press Ctrl+C to stop.");

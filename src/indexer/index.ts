@@ -324,11 +324,7 @@ if (import.meta.main) {
     const running = await startIndexer(config);
 
     console.log(`[indexer] listening on http://localhost:${running.server.port}`);
-    console.log(
-        `[indexer] llm enrichment: ${
-            config.llm ? `${config.llm.client}/${config.llm.model}` : "disabled (fallback cards, no node summaries)"
-        }`,
-    );
+    console.log(`[indexer] llm: ${config.llm.client}/${config.llm.model}`);
     console.log(`[indexer] hosted OCR: ${config.ocr ? `enabled (${config.ocr.parseMode})` : "disabled"}`);
 
     const shutdown = async () => {

@@ -10,10 +10,15 @@ import {
     requeueStaleJobs,
 } from "../db/write";
 import type { Card } from "@/types/docs";
-import type { FailureInfo, Job, WorkerOptions } from "@/types/indexer";
+import type { FailureInfo, Job, RecoveryOptions, WorkerOptions } from "@/types/indexer";
 import { messageOf } from "@/utils/errors";
 import { truncate } from "@/utils/text";
-import { buildFallbackCard, generateDocumentCard, generateNodeSummaries, titleFromFilename } from "./ai/gen";
+import {
+    generateDocumentCard,
+    generateNodeSummaries,
+    LlmEnrichmentError,
+    titleFromFilename,
+} from "./ai/gen";
 import { convertDocument, DocumentConversionError, formatConversionError } from "./convert";
 import {
     cleanupOrphanedQueuedDocuments,
@@ -45,6 +50,13 @@ function describeFailure(error: unknown): FailureInfo {
             code: error.code,
             message: `${error.code}: ${error.message}`,
             retryable: false,
+        };
+    }
+    if (error instanceof LlmEnrichmentError) {
+        return {
+            code: error.code,
+            message: `${error.code}: ${error.message}`,
+            retryable: error.retryable,
         };
     }
     return {
@@ -83,10 +95,11 @@ async function convertWithOcrFallback(
 
 /**
  * Processes one claimed job: reads the staged file from docsJob, converts it,
- * builds the section tree, optionally enriches it with an LLM, publishes the
- * document atomically, and records the outcome on the job row.
+ * builds the section tree, generates the document card and node summaries with
+ * the LLM, publishes the document atomically, and records the outcome on the
+ * job row.
  */
-export async function processDocumentJob(db: SQL, job: Job, options: WorkerOptions = {}): Promise<Job | null> {
+export async function processDocumentJob(db: SQL, job: Job, options: WorkerOptions): Promise<Job | null> {
     const docsJobDir = options.docsJobDir ?? resolveDocsJobDir();
     const maxAttempts = Math.max(1, options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
 
@@ -98,27 +111,16 @@ export async function processDocumentJob(db: SQL, job: Job, options: WorkerOptio
         const fallbackTitle = titleFromFilename(queued.meta.originalName) || job.docId;
         const sections = buildSectionTree(markdown, { fallbackTitle });
 
-        let card: Card;
-        let summaries = new Map<string, string>();
-        if (options.llm) {
-            card = await generateDocumentCard(
-                {
-                    originalName: queued.meta.originalName,
-                    fallbackTitle,
-                    markdown,
-                    sections,
-                },
-                options.llm,
-            );
-            summaries = await generateNodeSummaries(sections, options.llm);
-        } else {
-            card = buildFallbackCard({
+        const card: Card = await generateDocumentCard(
+            {
                 originalName: queued.meta.originalName,
                 fallbackTitle,
                 markdown,
                 sections,
-            });
-        }
+            },
+            options.llm,
+        );
+        const summaries = await generateNodeSummaries(sections, options.llm);
         const nodes = flattenSections(sections, summaries);
 
         await publishDocument(db, {
@@ -170,7 +172,7 @@ export async function processDocumentJob(db: SQL, job: Job, options: WorkerOptio
 }
 
 /** Claims and processes one queued job. Returns its final row, or null when the queue is empty. */
-export async function processNextJob(db: SQL, options: WorkerOptions = {}): Promise<Job | null> {
+export async function processNextJob(db: SQL, options: WorkerOptions): Promise<Job | null> {
     const job = await claimJob(db);
     if (!job) {
         return null;
@@ -183,7 +185,7 @@ export async function processNextJob(db: SQL, options: WorkerOptions = {}): Prom
  * Startup recovery: requeues stale running jobs, removes abandoned staging
  * directories, and deletes queued document folders no active job references.
  */
-export async function recoverStaleJobs(db: SQL, options: WorkerOptions = {}): Promise<Job[]> {
+export async function recoverStaleJobs(db: SQL, options: RecoveryOptions = {}): Promise<Job[]> {
     const docsJobDir = options.docsJobDir ?? resolveDocsJobDir();
     const requeued = await requeueStaleJobs(db, options.staleJobMinutes ?? 10);
     if (requeued.length > 0) {
@@ -210,7 +212,7 @@ export async function recoverStaleJobs(db: SQL, options: WorkerOptions = {}): Pr
 }
 
 /** Starts the polling worker loop. Only one loop should run per process. */
-export function startWorker(db: SQL, options: WorkerOptions = {}): { stop: () => void } {
+export function startWorker(db: SQL, options: WorkerOptions): { stop: () => void } {
     const pollIntervalMs = options.pollIntervalMs ?? 1000;
     let stopped = false;
 

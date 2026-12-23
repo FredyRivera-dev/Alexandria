@@ -28,10 +28,12 @@ function parseInteger(
     return value;
 }
 
-function loadLlmConfig(env: Record<string, string | undefined>): LlmConfig | null {
+function loadLlmConfig(env: Record<string, string | undefined>): LlmConfig {
     const model = env.LLM_MODEL?.trim();
     if (!model) {
-        return null;
+        throw new Error(
+            "LLM_MODEL is required: document cards and node summaries are generated with an LLM (pass --model or set LLM_MODEL)",
+        );
     }
     const clientRaw = env.LLM_CLIENT?.trim() || "OpenAICompatible";
     if (!CLIENTS.includes(clientRaw as Clients)) {

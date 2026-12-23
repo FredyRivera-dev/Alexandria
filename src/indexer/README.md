@@ -3,9 +3,10 @@
 The indexer turns uploaded files into navigable documents in Postgres.
 
 It receives a file through HTTP, keeps the original in a local `docsJob` directory,
-converts it to Markdown, builds a section tree from its headings, optionally asks an
-LLM for a catalog card and per-section summaries, and publishes everything in a
-single transaction. A polling worker processes the queue inside the same process.
+converts it to Markdown, builds a section tree from its headings, uses an LLM to
+generate the document card and the per-section summaries that make up the document
+index, and publishes everything in a single transaction. A polling worker processes
+the queue inside the same process.
 
 ```
 client
@@ -20,7 +21,7 @@ Hono API ──► docsJob/<jobKey>/source.<ext>   (original file + meta.json)
                     │
                     ├─ convert    file → Markdown (anydoc; .txt/.md read directly)
                     ├─ structure  Markdown → section tree
-                    ├─ enrich     card + node summaries (optional LLM, deterministic fallback)
+                    ├─ enrich     card + node summaries (LLM, required)
                     ├─ publish    documents + nodes in ONE Postgres transaction
                     ├─ complete   job status = done
                     └─ cleanup    delete docsJob/<jobKey>/
@@ -32,9 +33,8 @@ replaced or untouched; there is no partial state.
 ## Running
 
 ```sh
-bun run db:up                                # start dev Postgres (docker compose)
-bun run src/index.ts indexer up              # HTTP API + worker on http://localhost:3001
-bun run src/index.ts indexer up --model ...  # same, with LLM enrichment
+bun run db:up                                                  # start dev Postgres (docker compose)
+bun run src/index.ts indexer up --client OpenAI --model gpt-4o-mini
 ```
 
 The root `src/index.ts` is the `alexandria` CLI. Link it once with `bun link` to
@@ -43,7 +43,7 @@ use the `alexandria` command directly:
 ```sh
 bun link
 alexandria indexer up --client OpenAI --model gpt-4o-mini
-alexandria indexer up --database-url postgres://postgres:postgres@127.0.0.1:5432/alexandria
+alexandria indexer up --database-url postgres://postgres:postgres@127.0.0.1:5432/alexandria --client OpenAI --model gpt-4o-mini
 ```
 
 CLI flags override environment variables (and `.env`); options not passed as flags
@@ -52,7 +52,7 @@ fall back to the existing environment/configuration:
 | Flag | Env fallback | Default | Description |
 | ---- | ------------ | ------- | ----------- |
 | `--database-url <url>` | `DATABASE_URL` | — (required) | Postgres owner connection string. |
-| `--model <id>` | `LLM_MODEL` | unset | LLM model for card and node summaries. When unset (here and in env), LLM enrichment is disabled. |
+| `--model <id>` | `LLM_MODEL` | — (required) | LLM model for card and node summaries. |
 | `--client <name>` | `LLM_CLIENT` | `OpenAICompatible` | One of `OpenAI`, `OpenAICompatible`, `Anthropic`, `Google`, `Meta`. |
 | `--base-url <url>` | `LLM_BASE_URL` | unset | LLM API base URL. Required for `OpenAICompatible`. |
 | `--api-key <key>` | `LLM_API_KEY` | unset | LLM API key. Required for `OpenAICompatible`. |
@@ -66,9 +66,9 @@ cleanly on `Ctrl+C` (`SIGINT`/`SIGTERM`). The remaining settings (OCR, file limi
 Other scripts: `bun run dev` (CLI in watch mode), `bun run start` (`indexer up`),
 `bun run dev-server-indexer` (runs `src/indexer/index.ts` directly).
 
-Bun loads `.env` automatically. `DATABASE_URL` is required (via env or
-`--database-url`); everything else has a default or disables a feature (see
-[Configuration](#configuration)).
+Bun loads `.env` automatically. `DATABASE_URL` and the LLM configuration
+(`LLM_MODEL`, plus the client/base URL/API key as needed) are required; everything
+else has a default or disables a feature (see [Configuration](#configuration)).
 
 If the indexer crashes while a job is `running`, the next startup requeues jobs that
 are older than `INDEXER_STALE_JOB_MINUTES` (set it to `0` to requeue every running
@@ -349,25 +349,25 @@ siblings), `depth`, `title`, `summary`, `text`, `structure`, `startIndex`,
 
 ### 3. Enrich (`ai/gen.ts`)
 
-LLM enrichment is optional. **If `LLM_MODEL` is unset, no LLM calls are made**:
-
-- The card uses `name` = filename-derived title, `summary` = ~300-char plain-text
-  excerpt of the document (or `No summary available.`), `keywords` = `[]`.
-- No node summaries are generated (`summary` stays `null`).
-
-When an LLM is configured (see `LLM_*` below):
+LLM enrichment is **required**: it produces the catalog card shown in collections
+and the node summaries that make up the document outline/index. The indexer refuses
+to start without a valid `LLM_MODEL` configuration (see `LLM_*` below).
 
 - **Card**: `generateText` with structured output validated by `cardSchema` from
   `src/types/docs.ts` — `name` (short title), `summary` (2–4 sentences),
   `keywords` (5–10 terms, deduplicated, capped at 20). The prompt gets the filename,
   detected title, up to 40 outline lines and the first 6000 characters of Markdown.
+  A card missing a name, summary or keywords is treated as an error.
 - **Node summaries**: nodes that have their own text are sent in batches (up to 8
   nodes / ~12k characters per batch, max 4000 characters of text per node, up to 3
-  concurrent batches). The model must return one short summary per `nodeId`.
+  concurrent batches). The model must return one short summary per `nodeId`; if any
+  node is left without a summary, the enrichment fails.
 - Prompts ask the model to answer in the document's language.
-- Any LLM failure degrades gracefully: the card falls back to the deterministic
-  card above and failed summary batches simply leave those summaries `null`. A
-  failure never fails the job.
+- There is no deterministic fallback and failures are never swallowed. Any LLM
+  failure raises an `LlmEnrichmentError` (`llm` code): transient errors (network,
+  timeouts, 408/409/429/5xx) are retried by the worker, while permanent errors
+  (e.g. rejected API key or missing provider config) fail the job immediately. The
+  document is only published after both the card and every node summary succeed.
 
 ### 4. Publish (`src/db/write.ts`)
 
@@ -403,6 +403,7 @@ kept with a `failed.json` marker for inspection.
 | `tooLarge` | File exceeds `INDEXER_MAX_FILE_BYTES`. | no |
 | `io` | File could not be read. | yes |
 | `hosted` | Firecrawl Parse call failed (network, timeout, 5xx, ...). API key rejected, out of credits and invalid parse mode are treated as permanent. | transient failures only |
+| `llm` | Card or node summary generation failed or returned incomplete output. Provider config errors and 4xx responses (except 408/409/429) are permanent. | transient failures only |
 | `invalidSourceUri` / `missingSource` / `invalidMeta` | `docsJob` source is malformed or missing. | no |
 | `indexer` | Any other unexpected error. | no |
 
@@ -492,7 +493,7 @@ override the matching variable.
 | `INDEXER_STALE_JOB_MINUTES` | `10` | Running jobs older than this are requeued on startup. `0` requeues every running job. |
 | `INDEXER_POLL_MS` | `1000` | Idle poll interval of the worker loop. |
 | `DOCS_JOB_DIR` | `~/.local/share/alexandria/docsJob` | Local staging directory. `~` is expanded. |
-| `LLM_MODEL` | unset | Model id. If unset, LLM enrichment is disabled. |
+| `LLM_MODEL` | — (required) | Model id used for document cards and node summaries. |
 | `LLM_CLIENT` | `OpenAICompatible` | One of `OpenAI`, `OpenAICompatible`, `Anthropic`, `Google`, `Meta`. |
 | `LLM_BASE_URL` | unset | Base URL. Required for `OpenAICompatible`. |
 | `LLM_API_KEY` | unset | API key. Required for `OpenAICompatible`; optional/pass-through for the SDK clients. |
@@ -501,9 +502,9 @@ override the matching variable.
 | `FIRECRAWL_API_KEY` | unset | Optional key for Firecrawl Parse (keyless works with lower limits). |
 | `FIRECRAWL_API_URL` | unset | Optional override for the Firecrawl Parse API base URL. |
 
-Invalid values (non-integer ports, unknown client, `LLM_CLIENT=OpenAICompatible`
-without base URL/key, bad `INDEXER_OCR_PARSE_MODE`, ...) make the process exit on
-startup with a clear error.
+Missing or invalid values (missing `LLM_MODEL`, non-integer ports, unknown client,
+`LLM_CLIENT=OpenAICompatible` without base URL/key, bad `INDEXER_OCR_PARSE_MODE`,
+...) make the process exit on startup with a clear error.
 
 ## Database integration
 
@@ -538,7 +539,7 @@ Concurrency notes:
 | `convert.ts` | File → Markdown via anydoc, error classification, hosted OCR options. |
 | `structure.ts` | Markdown → section tree, flattening to `PublishNode[]`. |
 | `ai/providers.ts` | `getProvider` factory for the supported LLM clients and `LlmConfig`. |
-| `ai/gen.ts` | Card generation, node summaries, deterministic fallbacks. |
+| `ai/gen.ts` | Card generation, node summaries (required LLM enrichment). |
 | `worker.ts` | Job processing, retries, startup recovery, polling loop. Exports `processNextJob`, `processDocumentJob`, `recoverStaleJobs`, `startWorker`. |
 
 Shared types live in `src/types/`:

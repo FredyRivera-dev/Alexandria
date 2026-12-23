@@ -29,8 +29,34 @@ const summariesOutputSchema = z.object({
     ),
 });
 
+export class LlmEnrichmentError extends Error {
+    readonly code = "llm" as const;
+    readonly retryable: boolean;
+
+    constructor(message: string, options: { retryable?: boolean; cause?: unknown } = {}) {
+        super(message, options.cause === undefined ? undefined : { cause: options.cause });
+        this.name = "LlmEnrichmentError";
+        this.retryable = options.retryable ?? true;
+    }
+}
+
+function isRetryableLlmError(error: unknown): boolean {
+    const statusCode = (error as { statusCode?: unknown } | null)?.statusCode;
+    if (typeof statusCode === "number") {
+        return statusCode === 408 || statusCode === 409 || statusCode === 429 || statusCode >= 500;
+    }
+    return true;
+}
+
 function createModel(config: LlmConfig): LanguageModel {
-    return getProvider(config.client, config.baseUrl, config.apiKey).languageModel(config.model);
+    try {
+        return getProvider(config.client, config.baseUrl, config.apiKey).languageModel(config.model);
+    } catch (error) {
+        throw new LlmEnrichmentError(`Could not create LLM provider "${config.client}": ${messageOf(error)}`, {
+            retryable: false,
+            cause: error,
+        });
+    }
 }
 
 function sanitizeLine(value: unknown): string {
@@ -57,39 +83,6 @@ export function titleFromFilename(filename: string): string {
     return title ? title.charAt(0).toUpperCase() + title.slice(1) : "Untitled";
 }
 
-function plainTextExcerpt(markdown: string, maxChars = 300): string {
-    const plain = markdown
-        .replace(/```[\s\S]*?```/g, " ")
-        .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-        .replace(/^ {0,3}#{1,6}[ \t]+/gm, "")
-        .replace(/^\s*[-*+][ \t]+/gm, "")
-        .replace(/^\s*\d+\.[ \t]+/gm, "")
-        .replace(/[|*_`>#]/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-    if (!plain) {
-        return "";
-    }
-    if (plain.length <= maxChars) {
-        return plain;
-    }
-    const cut = plain.slice(0, maxChars);
-    const lastSpace = cut.lastIndexOf(" ");
-    const excerpt = lastSpace > maxChars * 0.6 ? cut.slice(0, lastSpace) : cut;
-    return `${excerpt.trim()}...`;
-}
-
-export function buildFallbackCard(input: CardInput): Card {
-    const name = sanitizeLine(input.fallbackTitle).slice(0, 200) || titleFromFilename(input.originalName);
-    const excerpt = plainTextExcerpt(input.markdown);
-    return {
-        name,
-        summary: excerpt || "No summary available.",
-        keywords: [],
-    };
-}
-
 function collectOutline(sections: SectionNode[], limit = 40): string[] {
     const lines: string[] = [];
     const visit = (nodes: SectionNode[], depth: number) => {
@@ -108,10 +101,12 @@ function collectOutline(sections: SectionNode[], limit = 40): string[] {
     return lines;
 }
 
-function normalizeCard(card: Card, input: CardInput): Card {
-    const fallback = buildFallbackCard(input);
-    const name = sanitizeLine(card.name).slice(0, 200) || fallback.name;
-    const summary = sanitizeSummary(card.summary) || fallback.summary;
+function normalizeCard(card: Card): Card {
+    const name = sanitizeLine(card.name).slice(0, 200);
+    const summary = sanitizeSummary(card.summary);
+    if (!name || !summary) {
+        throw new LlmEnrichmentError("LLM returned a card without a name or summary");
+    }
     const keywords: string[] = [];
     const seen = new Set<string>();
     for (const raw of card.keywords ?? []) {
@@ -126,10 +121,14 @@ function normalizeCard(card: Card, input: CardInput): Card {
             break;
         }
     }
+    if (keywords.length === 0) {
+        throw new LlmEnrichmentError("LLM returned a card without keywords");
+    }
     return { name, summary, keywords };
 }
 
 export async function generateDocumentCard(input: CardInput, config: LlmConfig): Promise<Card> {
+    const model = createModel(config);
     const outline = collectOutline(input.sections);
     const excerpt = input.markdown.trim().slice(0, 6000);
     const prompt = [
@@ -141,18 +140,23 @@ export async function generateDocumentCard(input: CardInput, config: LlmConfig):
 
     try {
         const { output } = await generateText({
-            model: createModel(config),
+            model,
             instructions: CARD_INSTRUCTIONS,
             output: Output.object({ schema: cardSchema }),
             prompt,
         });
         if (!output) {
-            return buildFallbackCard(input);
+            throw new LlmEnrichmentError("LLM returned an empty document card");
         }
-        return normalizeCard(output, input);
+        return normalizeCard(output);
     } catch (error) {
-        console.warn(`[indexer] card generation failed, using fallback: ${messageOf(error)}`);
-        return buildFallbackCard(input);
+        if (error instanceof LlmEnrichmentError) {
+            throw error;
+        }
+        throw new LlmEnrichmentError(`Document card generation failed: ${messageOf(error)}`, {
+            retryable: isRetryableLlmError(error),
+            cause: error,
+        });
     }
 }
 
@@ -200,7 +204,8 @@ function makeBatches(nodes: SummaryCandidate[], maxChars: number, maxNodes: numb
 
 /**
  * Generates short summaries for every node that has its own text.
- * LLM failures degrade gracefully: affected nodes simply get no summary.
+ * Every candidate must receive a summary; any failure rejects so the job can
+ * be retried instead of publishing an incomplete index.
  */
 export async function generateNodeSummaries(
     sections: SectionNode[],
@@ -213,39 +218,47 @@ export async function generateNodeSummaries(
         return result;
     }
 
-    let model: LanguageModel;
-    try {
-        model = createModel(config);
-    } catch (error) {
-        console.warn(`[indexer] could not create LLM provider for summaries: ${messageOf(error)}`);
-        return result;
-    }
-
+    const model = createModel(config);
     const batches = makeBatches(candidates, options.maxCharsPerBatch ?? 12000, options.maxNodesPerBatch ?? 8);
     const limit = Math.max(1, Math.min(options.concurrency ?? 3, batches.length));
 
     await mapWithConcurrency(batches, limit, async (batch) => {
+        let output: z.infer<typeof summariesOutputSchema> | undefined;
         try {
-            const { output } = await generateText({
+            ({ output } = await generateText({
                 model,
                 instructions: SUMMARY_INSTRUCTIONS,
                 output: Output.object({ schema: summariesOutputSchema }),
                 prompt: `Sections to summarize (JSON):\n${JSON.stringify(batch)}`,
-            });
-            const allowed = new Map(batch.map((node) => [node.nodeId, node]));
-            for (const item of output?.summaries ?? []) {
-                if (!allowed.has(item.nodeId)) {
-                    continue;
-                }
-                const summary = sanitizeLine(item.summary).slice(0, 1000);
-                if (summary) {
-                    result.set(item.nodeId, summary);
-                }
-            }
+            }));
         } catch (error) {
-            console.warn(`[indexer] node summary batch failed: ${messageOf(error)}`);
+            throw new LlmEnrichmentError(`Node summary batch failed: ${messageOf(error)}`, {
+                retryable: isRetryableLlmError(error),
+                cause: error,
+            });
+        }
+        const allowed = new Map(batch.map((node) => [node.nodeId, node]));
+        for (const item of output?.summaries ?? []) {
+            if (!allowed.has(item.nodeId)) {
+                continue;
+            }
+            const summary = sanitizeLine(item.summary).slice(0, 1000);
+            if (summary) {
+                result.set(item.nodeId, summary);
+            }
         }
     });
+
+    const missing = candidates.filter((node) => !result.has(node.nodeId));
+    if (missing.length > 0) {
+        const sample = missing
+            .slice(0, 10)
+            .map((node) => node.nodeId)
+            .join(", ");
+        throw new LlmEnrichmentError(
+            `LLM omitted summaries for ${missing.length} node(s): ${sample}${missing.length > 10 ? ", ..." : ""}`,
+        );
+    }
 
     return result;
 }

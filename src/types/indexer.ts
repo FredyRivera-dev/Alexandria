@@ -46,7 +46,7 @@ export type IndexerConfig = {
     maxFileBytes: number;
     staleJobMinutes: number;
     pollIntervalMs: number;
-    llm: LlmConfig | null;
+    llm: LlmConfig;
     ocr: HostedOcrOptions | null;
 };
 
@@ -147,12 +147,16 @@ export type RawChunk = {
 // Worker
 
 export type WorkerOptions = {
+    llm: LlmConfig;
     docsJobDir?: string;
-    llm?: LlmConfig | null;
     ocr?: HostedOcrOptions | null;
     maxAttempts?: number;
     maxFileBytes?: number;
     pollIntervalMs?: number;
+};
+
+export type RecoveryOptions = {
+    docsJobDir?: string;
     staleJobMinutes?: number;
 };
 
