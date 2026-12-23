@@ -2,12 +2,11 @@ import type { SQL } from "bun";
 import type {
     CollectionInfo,
     CollectionUpdate,
-    Job,
-    JobStatus,
     NewCollection,
-    NewJob,
+    PreparedNode,
     PublishDocumentInput,
-} from "./types";
+} from "@/types/docs";
+import type { Job, JobRow, NewJob } from "@/types/indexer";
 
 export async function createCollection(db: SQL, input: NewCollection): Promise<CollectionInfo> {
     const [collection] = await db<CollectionInfo[]>`
@@ -49,20 +48,6 @@ export async function deleteCollection(db: SQL, collectionId: string): Promise<b
     `;
     return rows.length > 0;
 }
-
-type PreparedNode = {
-    nodeId: string;
-    parentId: string | null;
-    position: number;
-    depth: number;
-    title: string;
-    summary: string | null;
-    text: string | null;
-    structure: string | null;
-    startIndex: number | null;
-    endIndex: number | null;
-    tokenCount: number | null;
-};
 
 function prepareNodes(input: PublishDocumentInput): PreparedNode[] {
     return input.nodes.map((node) => ({
@@ -169,19 +154,6 @@ export async function deleteDocument(db: SQL, documentId: string): Promise<boole
     return rows.length > 0;
 }
 
-type JobRow = {
-    id: number | string | bigint;
-    collection_id: string;
-    doc_id: string;
-    source_uri: string;
-    status: JobStatus;
-    attempts: number;
-    error: string | null;
-    created_at: Date;
-    started_at: Date | null;
-    finished_at: Date | null;
-};
-
 function mapJob(row: JobRow): Job {
     return {
         id: Number(row.id),
@@ -249,4 +221,74 @@ export async function failJob(db: SQL, jobId: number, error: string): Promise<Jo
     `;
     const row = rows[0];
     return row ? mapJob(row) : null;
+}
+
+export async function getJob(db: SQL, jobId: number): Promise<Job | null> {
+    const rows = await db<JobRow[]>`
+        select *
+        from jobs
+        where id = ${jobId}
+    `;
+    const row = rows[0];
+    return row ? mapJob(row) : null;
+}
+
+/**
+ * Puts a running job back in the queue after a retryable failure.
+ * The error is kept on the row so it is visible while the job waits for its next attempt.
+ */
+export async function requeueJob(db: SQL, jobId: number, error: string | null = null): Promise<Job | null> {
+    const rows = await db<JobRow[]>`
+        update jobs
+        set status = 'queued', error = ${error}, started_at = null, finished_at = null
+        where id = ${jobId} and status = 'running'
+        returning *
+    `;
+    const row = rows[0];
+    return row ? mapJob(row) : null;
+}
+
+/** Puts a failed job back in the queue for a manual retry. */
+export async function retryJob(db: SQL, jobId: number): Promise<Job | null> {
+    const rows = await db<JobRow[]>`
+        update jobs
+        set status = 'queued', error = null, started_at = null, finished_at = null
+        where id = ${jobId} and status = 'failed'
+        returning *
+    `;
+    const row = rows[0];
+    return row ? mapJob(row) : null;
+}
+
+/**
+ * Returns the source URIs of jobs that still need their staged file
+ * (queued, running or failed jobs kept for inspection/retry).
+ */
+export async function listActiveJobSourceUris(db: SQL, prefix: string): Promise<Set<string>> {
+    const rows = await db<{ source_uri: string }[]>`
+        select distinct source_uri
+        from jobs
+        where status in ('queued', 'running', 'failed')
+          and source_uri like ${`${prefix}%`}
+    `;
+    return new Set(Array.from(rows, (row) => row.source_uri));
+}
+
+/**
+ * Requeues running jobs that started more than `staleAfterMinutes` ago.
+ * Pass 0 to requeue every running job (single-worker restart recovery).
+ */
+export async function requeueStaleJobs(db: SQL, staleAfterMinutes = 10): Promise<Job[]> {
+    const minutes = Math.max(0, Math.trunc(staleAfterMinutes));
+    const rows = await db<JobRow[]>`
+        update jobs
+        set status = 'queued', started_at = null, finished_at = null
+        where status = 'running'
+          and (
+              started_at is null
+              or started_at <= now() - make_interval(mins => ${minutes}::int)
+          )
+        returning *
+    `;
+    return Array.from(rows).map(mapJob);
 }

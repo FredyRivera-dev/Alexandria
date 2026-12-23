@@ -9,12 +9,11 @@ import type {
     NodeSearchHit,
     OutlineNode,
     Section,
-} from "./types";
+    SectionRow,
+} from "@/types/docs";
 
 const DEFAULT_SEARCH_LIMIT = 10;
 const MAX_SEARCH_LIMIT = 50;
-
-type SectionRow = Omit<Section, "hasChildren" | "children">;
 
 function normalizeLimit(limit: number): number {
     if (!Number.isFinite(limit)) {

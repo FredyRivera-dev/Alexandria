@@ -1,0 +1,239 @@
+import type { SQL } from "bun";
+import {
+    claimJob,
+    completeJob,
+    failJob,
+    getJob,
+    listActiveJobSourceUris,
+    publishDocument,
+    requeueJob,
+    requeueStaleJobs,
+} from "../db/write";
+import type { Card } from "@/types/docs";
+import type { FailureInfo, Job, WorkerOptions } from "@/types/indexer";
+import { messageOf } from "@/utils/errors";
+import { truncate } from "@/utils/text";
+import { buildFallbackCard, generateDocumentCard, generateNodeSummaries, titleFromFilename } from "./ai/gen";
+import { convertDocument, DocumentConversionError, formatConversionError } from "./convert";
+import {
+    cleanupOrphanedQueuedDocuments,
+    cleanupStaleTmp,
+    clearQueuedDocumentFailure,
+    DOCS_JOB_URI_PREFIX,
+    DocsJobError,
+    markQueuedDocumentFailed,
+    removeQueuedDocument,
+    resolveDocsJobDir,
+    resolveQueuedDocument,
+} from "./docsJob";
+import { buildSectionTree, flattenSections } from "./structure";
+
+export const DEFAULT_MAX_ATTEMPTS = 3;
+export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_ERROR_LENGTH = 4000;
+
+function describeFailure(error: unknown): FailureInfo {
+    if (error instanceof DocumentConversionError) {
+        return {
+            code: error.code,
+            message: formatConversionError(error),
+            retryable: error.retryable,
+        };
+    }
+    if (error instanceof DocsJobError) {
+        return {
+            code: error.code,
+            message: `${error.code}: ${error.message}`,
+            retryable: false,
+        };
+    }
+    return {
+        code: "indexer",
+        message: `indexer: ${messageOf(error)}`,
+        retryable: false,
+    };
+}
+
+async function convertWithOcrFallback(
+    sourcePath: string,
+    originalName: string,
+    options: WorkerOptions,
+) {
+    const baseOptions = {
+        originalName,
+        maxBytes: options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES,
+    };
+    try {
+        return await convertDocument(sourcePath, baseOptions);
+    } catch (error) {
+        if (error instanceof DocumentConversionError && error.code === "needsOcr" && options.ocr) {
+            const { parseMode, apiKey, apiUrl } = options.ocr;
+            console.warn(`[indexer] "${originalName}" needs OCR; retrying with hosted OCR (${parseMode})`);
+            return await convertDocument(sourcePath, {
+                ...baseOptions,
+                ocr: "hosted",
+                parseMode,
+                ...(apiKey ? { apiKey } : {}),
+                ...(apiUrl ? { apiUrl } : {}),
+            });
+        }
+        throw error;
+    }
+}
+
+/**
+ * Processes one claimed job: reads the staged file from docsJob, converts it,
+ * builds the section tree, optionally enriches it with an LLM, publishes the
+ * document atomically, and records the outcome on the job row.
+ */
+export async function processDocumentJob(db: SQL, job: Job, options: WorkerOptions = {}): Promise<Job | null> {
+    const docsJobDir = options.docsJobDir ?? resolveDocsJobDir();
+    const maxAttempts = Math.max(1, options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
+
+    try {
+        const queued = await resolveQueuedDocument(job.sourceUri, docsJobDir);
+        await clearQueuedDocumentFailure(job.sourceUri, docsJobDir).catch(() => {});
+
+        const { markdown } = await convertWithOcrFallback(queued.sourcePath, queued.meta.originalName, options);
+        const fallbackTitle = titleFromFilename(queued.meta.originalName) || job.docId;
+        const sections = buildSectionTree(markdown, { fallbackTitle });
+
+        let card: Card;
+        let summaries = new Map<string, string>();
+        if (options.llm) {
+            card = await generateDocumentCard(
+                {
+                    originalName: queued.meta.originalName,
+                    fallbackTitle,
+                    markdown,
+                    sections,
+                },
+                options.llm,
+            );
+            summaries = await generateNodeSummaries(sections, options.llm);
+        } else {
+            card = buildFallbackCard({
+                originalName: queued.meta.originalName,
+                fallbackTitle,
+                markdown,
+                sections,
+            });
+        }
+        const nodes = flattenSections(sections, summaries);
+
+        await publishDocument(db, {
+            id: job.docId,
+            collectionId: job.collectionId,
+            name: card.name,
+            summary: card.summary,
+            keywords: card.keywords,
+            sourceUri: job.sourceUri,
+            sourceHash: queued.meta.sha256,
+            nodes,
+        });
+
+        const completed = await completeJob(db, job.id);
+        try {
+            await removeQueuedDocument(queued.jobKey, docsJobDir);
+        } catch (cleanupError) {
+            console.warn(`[indexer] job ${job.id}: could not remove queued source: ${messageOf(cleanupError)}`);
+        }
+        console.log(`[indexer] published document "${job.docId}" (job ${job.id}, ${nodes.length} nodes)`);
+        return completed ?? (await getJob(db, job.id));
+    } catch (error) {
+        const failure = describeFailure(error);
+        const message = truncate(failure.message, MAX_ERROR_LENGTH);
+        const canRetry = failure.retryable && job.attempts < maxAttempts;
+
+        try {
+            if (canRetry) {
+                console.warn(
+                    `[indexer] job ${job.id} retryable failure (attempt ${job.attempts}/${maxAttempts}): ${message}`,
+                );
+                const updated = await requeueJob(db, job.id, message);
+                return updated ?? (await getJob(db, job.id));
+            }
+
+            const updated = await failJob(db, job.id, message);
+            await markQueuedDocumentFailed(
+                job.sourceUri,
+                { code: failure.code, message, attempts: job.attempts },
+                docsJobDir,
+            ).catch(() => {});
+            console.error(`[indexer] job ${job.id} failed: ${message}`);
+            return updated ?? (await getJob(db, job.id));
+        } catch (updateError) {
+            console.error(`[indexer] job ${job.id}: could not record failure: ${messageOf(updateError)}`);
+            return null;
+        }
+    }
+}
+
+/** Claims and processes one queued job. Returns its final row, or null when the queue is empty. */
+export async function processNextJob(db: SQL, options: WorkerOptions = {}): Promise<Job | null> {
+    const job = await claimJob(db);
+    if (!job) {
+        return null;
+    }
+    const result = await processDocumentJob(db, job, options);
+    return result ?? (await getJob(db, job.id));
+}
+
+/**
+ * Startup recovery: requeues stale running jobs, removes abandoned staging
+ * directories, and deletes queued document folders no active job references.
+ */
+export async function recoverStaleJobs(db: SQL, options: WorkerOptions = {}): Promise<Job[]> {
+    const docsJobDir = options.docsJobDir ?? resolveDocsJobDir();
+    const requeued = await requeueStaleJobs(db, options.staleJobMinutes ?? 10);
+    if (requeued.length > 0) {
+        console.warn(`[indexer] requeued ${requeued.length} stale job(s)`);
+    }
+    try {
+        const removed = await cleanupStaleTmp(docsJobDir);
+        if (removed > 0) {
+            console.warn(`[indexer] removed ${removed} stale temp director(ies)`);
+        }
+    } catch (error) {
+        console.warn(`[indexer] could not clean up stale temp dirs: ${messageOf(error)}`);
+    }
+    try {
+        const activeUris = await listActiveJobSourceUris(db, DOCS_JOB_URI_PREFIX);
+        const removed = await cleanupOrphanedQueuedDocuments(activeUris, docsJobDir);
+        if (removed > 0) {
+            console.warn(`[indexer] removed ${removed} orphaned queued document folder(s)`);
+        }
+    } catch (error) {
+        console.warn(`[indexer] could not clean up orphaned queued documents: ${messageOf(error)}`);
+    }
+    return requeued;
+}
+
+/** Starts the polling worker loop. Only one loop should run per process. */
+export function startWorker(db: SQL, options: WorkerOptions = {}): { stop: () => void } {
+    const pollIntervalMs = options.pollIntervalMs ?? 1000;
+    let stopped = false;
+
+    const loop = async () => {
+        while (!stopped) {
+            let processed = false;
+            try {
+                const job = await processNextJob(db, options);
+                processed = job !== null;
+            } catch (error) {
+                console.error(`[indexer] worker loop error: ${messageOf(error)}`);
+            }
+            if (processed && !stopped) {
+                continue;
+            }
+            await Bun.sleep(pollIntervalMs);
+        }
+    };
+
+    void loop();
+    return {
+        stop: () => {
+            stopped = true;
+        },
+    };
+}

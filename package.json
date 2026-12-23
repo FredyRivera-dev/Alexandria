@@ -4,12 +4,19 @@
   "module": "src/index.ts",
   "type": "module",
   "private": true,
+  "bin": {
+    "alexandria": "./src/index.ts"
+  },
   "scripts": {
-    "dev": "bun --watch run src/index.ts",
+    "dev": "bun --watch run src/index.ts indexer up",
     "dev-server-indexer": "bun run --hot src/indexer/index.ts",
-    "start": "bun run src/index.ts",
+    "start": "bun run src/index.ts indexer up",
     "typecheck": "bun check",
-    "build": "bun build src/index.ts --outdir dist --target bun"
+    "build": "bun build src/index.ts --outdir dist --target bun",
+    "db:up": "docker compose -f docker/docker-compose.db.yml up -d --wait",
+    "db:down": "docker compose -f docker/docker-compose.db.yml down",
+    "db:kill": "docker compose -f docker/docker-compose.db.yml down -v",
+    "db:logs": "docker compose -f docker/docker-compose.db.yml logs -f db"
   },
   "devDependencies": {
     "@types/bun": "latest"
@@ -23,7 +30,9 @@
     "@ai-sdk/meta": "^3.0.9",
     "@ai-sdk/openai": "^4.0.143",
     "@ai-sdk/openai-compatible": "^3.0.111",
+    "@clack/prompts": "^1.9.0",
     "@firecrawl/anydoc": "^0.2.5",
+    "@modelcontextprotocol/server": "^2.6.0",
     "ai": "^7.1.18",
     "hono": "^5.0.5",
     "zod": "^4.6.7"

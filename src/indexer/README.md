@@ -1,0 +1,568 @@
+# Alexandria Indexer
+
+The indexer turns uploaded files into navigable documents in Postgres.
+
+It receives a file through HTTP, keeps the original in a local `docsJob` directory,
+converts it to Markdown, builds a section tree from its headings, optionally asks an
+LLM for a catalog card and per-section summaries, and publishes everything in a
+single transaction. A polling worker processes the queue inside the same process.
+
+```
+client
+  │  POST /jobs (multipart)
+  ▼
+Hono API ──► docsJob/<jobKey>/source.<ext>   (original file + meta.json)
+  │
+  └────────► jobs row (status = queued)
+                    │
+                    ▼
+              worker loop (claimJob ... FOR UPDATE SKIP LOCKED)
+                    │
+                    ├─ convert    file → Markdown (anydoc; .txt/.md read directly)
+                    ├─ structure  Markdown → section tree
+                    ├─ enrich     card + node summaries (optional LLM, deterministic fallback)
+                    ├─ publish    documents + nodes in ONE Postgres transaction
+                    ├─ complete   job status = done
+                    └─ cleanup    delete docsJob/<jobKey>/
+```
+
+Readers (the MCP server) only see committed rows, so a document is either fully
+replaced or untouched; there is no partial state.
+
+## Running
+
+```sh
+bun run db:up                                # start dev Postgres (docker compose)
+bun run src/index.ts indexer up              # HTTP API + worker on http://localhost:3001
+bun run src/index.ts indexer up --model ...  # same, with LLM enrichment
+```
+
+The root `src/index.ts` is the `alexandria` CLI. Link it once with `bun link` to
+use the `alexandria` command directly:
+
+```sh
+bun link
+alexandria indexer up --client OpenAI --model gpt-4o-mini
+alexandria indexer up --database-url postgres://postgres:postgres@127.0.0.1:5432/alexandria
+```
+
+CLI flags override environment variables (and `.env`); options not passed as flags
+fall back to the existing environment/configuration:
+
+| Flag | Env fallback | Default | Description |
+| ---- | ------------ | ------- | ----------- |
+| `--database-url <url>` | `DATABASE_URL` | — (required) | Postgres owner connection string. |
+| `--model <id>` | `LLM_MODEL` | unset | LLM model for card and node summaries. When unset (here and in env), LLM enrichment is disabled. |
+| `--client <name>` | `LLM_CLIENT` | `OpenAICompatible` | One of `OpenAI`, `OpenAICompatible`, `Anthropic`, `Google`, `Meta`. |
+| `--base-url <url>` | `LLM_BASE_URL` | unset | LLM API base URL. Required for `OpenAICompatible`. |
+| `--api-key <key>` | `LLM_API_KEY` | unset | LLM API key. Required for `OpenAICompatible`. |
+| `--port <port>` | `INDEXER_PORT` | `3001` | HTTP port. |
+| `-h`, `--help` | | | Show the options for the command. |
+
+`alexandria indexer up` starts the HTTP API and worker in the same process and stops
+cleanly on `Ctrl+C` (`SIGINT`/`SIGTERM`). The remaining settings (OCR, file limits,
+`docsJob` dir, stale job threshold, ...) come from environment variables.
+
+Other scripts: `bun run dev` (CLI in watch mode), `bun run start` (`indexer up`),
+`bun run dev-server-indexer` (runs `src/indexer/index.ts` directly).
+
+Bun loads `.env` automatically. `DATABASE_URL` is required (via env or
+`--database-url`); everything else has a default or disables a feature (see
+[Configuration](#configuration)).
+
+If the indexer crashes while a job is `running`, the next startup requeues jobs that
+are older than `INDEXER_STALE_JOB_MINUTES` (set it to `0` to requeue every running
+job on startup) and cleans up abandoned directories in `docsJob`.
+
+## HTTP API
+
+Base URL defaults to `http://localhost:3001`.
+
+| Method   | Path                   | Purpose |
+| -------- | ---------------------- | ------- |
+| `GET`    | `/health`              | Liveness check. |
+| `POST`   | `/collections`         | Create a collection. |
+| `GET`    | `/collections`         | List collections with document counts. |
+| `GET`    | `/collections/:id`     | Collection details with its document cards. |
+| `PATCH`  | `/collections/:id`     | Rename a collection or change its description. |
+| `DELETE` | `/collections/:id`     | Delete a collection and everything inside it. |
+| `POST`   | `/jobs`                | Upload a document and enqueue it for indexing. |
+| `GET`    | `/jobs/:id`            | Current job state. |
+| `POST`   | `/jobs/:id/retry`      | Retry a failed job. |
+
+Timestamps are serialized as ISO 8601 strings. JSON error responses always have an
+`{ "error": string }` body unless noted otherwise.
+
+A job object looks like this:
+
+```json
+{
+  "id": 42,
+  "collectionId": "contracts-2026",
+  "docId": "vendor-agreement-a1b2c3d4",
+  "sourceUri": "docsJob/0d6a3f0e-6e0b-4d6e-9d4b-2f1a7c8e9f10/source.pdf",
+  "status": "queued",
+  "attempts": 0,
+  "error": null,
+  "createdAt": "2026-12-22T15:04:05.123Z",
+  "startedAt": null,
+  "finishedAt": null
+}
+```
+
+`status` is one of `queued`, `running`, `done` or `failed`.
+
+### `GET /health`
+
+Returns `200 { "ok": true }`.
+
+### `POST /collections`
+
+Creates a collection. Request body is JSON:
+
+```json
+{
+  "id": "contracts-2026",
+  "name": "Contracts 2026",
+  "description": "Signed vendor and customer agreements."
+}
+```
+
+| Field         | Type             | Required | Description |
+| ------------- | ---------------- | -------- | ----------- |
+| `id`          | string           | yes      | Stable collection id, 1–100 characters. Must start with a letter or digit and contain only letters, digits, `.`, `_` or `-` (slug style, e.g. `default`, `contracts-2026`). |
+| `name`        | string           | yes      | Display name, 1–200 characters after trimming. |
+| `description` | string \| null   | no       | Optional description, up to 4000 characters. Blank strings are stored as `null`. |
+
+```sh
+curl -X POST http://localhost:3001/collections \
+  -H 'content-type: application/json' \
+  -d '{"id":"contracts-2026","name":"Contracts 2026"}'
+```
+
+Success: `201 Created`
+
+```json
+{
+  "collection": {
+    "id": "contracts-2026",
+    "name": "Contracts 2026",
+    "description": "Signed vendor and customer agreements."
+  }
+}
+```
+
+| Status | When |
+| ------ | ---- |
+| `400`  | Invalid JSON, missing/invalid `id` or `name`, or invalid `description`. |
+| `409`  | A collection with that `id` already exists. |
+| `500`  | Database error. |
+
+### `GET /collections`
+
+Returns all collections sorted by name, each with its document count:
+
+```json
+{
+  "collections": [
+    {
+      "id": "contracts-2026",
+      "name": "Contracts 2026",
+      "description": "Signed vendor and customer agreements.",
+      "documentCount": 12
+    }
+  ]
+}
+```
+
+### `GET /collections/:id`
+
+Returns the collection plus its document cards (`id`, `name`, `summary`,
+`keywords`), sorted by name:
+
+```json
+{
+  "collection": {
+    "id": "contracts-2026",
+    "name": "Contracts 2026",
+    "description": "Signed vendor and customer agreements.",
+    "documents": [
+      {
+        "id": "vendor-agreement",
+        "name": "Vendor Agreement",
+        "summary": "Master services agreement with Acme Corp.",
+        "keywords": ["acme", "msa", "services"]
+      }
+    ]
+  }
+}
+```
+
+Returns `404` if the collection does not exist.
+
+### `PATCH /collections/:id`
+
+Updates `name` and/or `description`. Both fields are optional, but at least one must
+be present. Send `"description": null` (or `""`) to clear the description.
+
+```sh
+curl -X PATCH http://localhost:3001/collections/contracts-2026 \
+  -H 'content-type: application/json' \
+  -d '{"name":"Legal Contracts","description":null}'
+```
+
+Success: `200` with `{ "collection": { id, name, description } }` (no documents list).
+
+| Status | When |
+| ------ | ---- |
+| `400`  | Invalid JSON, no updatable fields, or invalid `name`/`description`. |
+| `404`  | The collection does not exist. |
+
+### `DELETE /collections/:id`
+
+Deletes the collection and cascades to its documents (`documents` and `nodes`) and
+its `jobs` rows. Any queued file still sitting in `docsJob` for those jobs becomes
+an orphaned folder and is removed by the startup sweep.
+
+Success: `204 No Content` with an empty body. Returns `404` if the collection does
+not exist.
+
+### `POST /jobs`
+
+Enqueues a document for indexing. The request body must be `multipart/form-data`:
+
+| Field          | Type   | Required | Description |
+| -------------- | ------ | -------- | ----------- |
+| `collectionId` | string | yes      | Id of an existing collection (create it with `POST /collections`). The collection is **not** created here. |
+| `file`         | file   | yes      | Document to index. Must be non-empty and at most `INDEXER_MAX_FILE_BYTES`. |
+| `docId`        | string | no       | Stable document id. If omitted, generated as `<filename-slug>-<8 hex chars>` (or `doc-<8 hex chars>` if the filename slug is empty). |
+
+The file is staged atomically in `docsJob` first, then the job row is inserted. If
+the insert fails, the staged folder is removed.
+
+```sh
+curl -X POST http://localhost:3001/jobs \
+  -F collectionId=contracts-2026 \
+  -F docId=vendor-agreement \
+  -F file=@./agreement.pdf
+```
+
+Success: `202 Accepted`
+
+```json
+{
+  "job": {
+    "id": 42,
+    "collectionId": "contracts-2026",
+    "docId": "vendor-agreement",
+    "sourceUri": "docsJob/0d6a3f0e-6e0b-4d6e-9d4b-2f1a7c8e9f10/source.pdf",
+    "status": "queued",
+    "attempts": 0,
+    "error": null,
+    "createdAt": "2026-12-22T15:04:05.123Z",
+    "startedAt": null,
+    "finishedAt": null
+  },
+  "sourceUri": "docsJob/0d6a3f0e-6e0b-4d6e-9d4b-2f1a7c8e9f10/source.pdf"
+}
+```
+
+Errors (all have an `{ "error": string }` body):
+
+| Status | When |
+| ------ | ---- |
+| `400`  | Body is not multipart; `collectionId` is missing; `file` is missing or empty. |
+| `404`  | The collection does not exist. |
+| `413`  | The file is larger than `INDEXER_MAX_FILE_BYTES`. |
+| `500`  | Staging or enqueueing failed on the server (nothing is left half-written). |
+
+Reusing a `docId` that already exists reindexes that document: in one transaction
+its card is updated, its old nodes are deleted, and the new nodes are inserted. If
+the `docId` belongs to another collection, the document is moved to the new
+`collectionId`.
+
+### `GET /jobs/:id`
+
+Returns the current job state: `200 { "job": Job }`.
+
+| Status | When |
+| ------ | ---- |
+| `400`  | `id` is not a positive integer. |
+| `404`  | No job with that id. |
+
+### `POST /jobs/:id/retry`
+
+Manual retry for a failed job. No request body. Only jobs with status `failed` can
+be retried; the job goes back to `queued` with `error` cleared and
+`startedAt`/`finishedAt` set to `null`. The `attempts` counter is **not** reset, so
+the next claim increments it.
+
+Returns `200 { "job": Job }`.
+
+| Status | When |
+| ------ | ---- |
+| `400`  | `id` is not a positive integer. |
+| `404`  | No job with that id. |
+| `409`  | The job exists but is not `failed` (`Job is <status>; only failed jobs can be retried`). |
+
+The original file is still in `docsJob` for failed jobs, so once the cause is fixed
+(for example, enabling hosted OCR) a retry just re-runs the pipeline.
+
+## Pipeline
+
+### 1. Convert (`convert.ts`)
+
+- `.txt`, `.md` and `.markdown` are read directly as UTF-8.
+- Everything else goes through [`@firecrawl/anydoc`](https://www.npmjs.com/package/@firecrawl/anydoc):
+  Word (`.doc/.docx/.docm`), PowerPoint (`.ppt/.pps/.pot/.pptx/.pptm/.ppsx/.ppsm`),
+  Excel (`.xls/.xlsx/.xlsm/.xlsb`), OpenDocument (`.odt/.ods/.odp`), RTF (`.rtf`),
+  EPUB (`.epub`), CSV (`.csv`) and PDF (`.pdf`), converted to GitHub-Flavored Markdown.
+- Empty output is rejected as `malformed`.
+- The file size is checked again before conversion (`tooLarge`).
+- Scanned or image-only PDFs fail with `needsOcr` (including `pages` and `pageCount`).
+  If `INDEXER_OCR=hosted`, the worker retries that PDF through Firecrawl Parse
+  (`POST /v2/parse`) with the configured `parseMode`. Without hosted OCR the job
+  fails with no external upload. Hosted OCR sends the whole PDF to Firecrawl.
+
+### 2. Structure (`structure.ts`)
+
+Markdown is parsed into a section tree:
+
+- ATX headings (`#` to `######`) become nodes with `structure` = `h1`..`h6`.
+  Headings inside fenced code blocks are ignored. Inline Markdown in heading text is
+  stripped for the node `title`.
+- Each node's `text` is only its own body (up to the next heading of any level);
+  child sections live in child nodes. Parent sections with no body of their own have
+  `text: null`.
+- Content before the first heading becomes a top-level `preamble` node, if non-empty.
+- A document without headings becomes a single `document` node titled from the
+  filename. If its body exceeds 6000 characters it is split into sibling `chunk`
+  nodes (`<Title> (Part 1)`, `(Part 2)`, ...).
+- Node ids are sequential pre-order ids: `n0001`, `n0002`, ...
+- `startIndex` / `endIndex` are 1-based line numbers in the converted Markdown.
+- `tokenCount` is a rough estimate (`ceil(chars / 4)` over title + text).
+- `\x00` and `\uFFFD` characters are removed before anything reaches Postgres.
+
+Nodes are flattened to rows with `nodeId`, `parentId`, `position` (order among
+siblings), `depth`, `title`, `summary`, `text`, `structure`, `startIndex`,
+`endIndex`, `tokenCount`.
+
+### 3. Enrich (`ai/gen.ts`)
+
+LLM enrichment is optional. **If `LLM_MODEL` is unset, no LLM calls are made**:
+
+- The card uses `name` = filename-derived title, `summary` = ~300-char plain-text
+  excerpt of the document (or `No summary available.`), `keywords` = `[]`.
+- No node summaries are generated (`summary` stays `null`).
+
+When an LLM is configured (see `LLM_*` below):
+
+- **Card**: `generateText` with structured output validated by `cardSchema` from
+  `src/types/docs.ts` — `name` (short title), `summary` (2–4 sentences),
+  `keywords` (5–10 terms, deduplicated, capped at 20). The prompt gets the filename,
+  detected title, up to 40 outline lines and the first 6000 characters of Markdown.
+- **Node summaries**: nodes that have their own text are sent in batches (up to 8
+  nodes / ~12k characters per batch, max 4000 characters of text per node, up to 3
+  concurrent batches). The model must return one short summary per `nodeId`.
+- Prompts ask the model to answer in the document's language.
+- Any LLM failure degrades gracefully: the card falls back to the deterministic
+  card above and failed summary batches simply leave those summaries `null`. A
+  failure never fails the job.
+
+### 4. Publish (`src/db/write.ts`)
+
+`publishDocument` runs in a single transaction:
+
+1. Upsert the `documents` row (card, keywords, `source_uri`, `source_hash`).
+2. Delete the document's existing `nodes`.
+3. Insert the new node tree.
+
+The `documents.search_vector` and `nodes.search_vector` columns are generated by
+Postgres, so full-text search is updated automatically.
+
+### 5. Complete and clean up (`worker.ts`)
+
+After the transaction commits, the job is marked `done` and the
+`docsJob/<jobKey>/` folder is deleted. If deleting the folder fails, the document is
+still published and a warning is logged; the leftover folder is swept later.
+
+## Job failures and retries
+
+When a job fails, `jobs.status` becomes `failed`, `jobs.error` stores
+`<code>: <message>` (truncated to 4000 characters), and the `docsJob` folder is
+kept with a `failed.json` marker for inspection.
+
+| Code | Meaning | Automatic retry? |
+| ---- | ------- | ---------------- |
+| `needsOcr` | PDF has scanned/image-only pages and hosted OCR is disabled. | no |
+| `encrypted` | Password-protected or encrypted file. | no |
+| `unsupported` | Unknown or unsupported format. | no |
+| `malformed` | No extractable content / unusable file. | no |
+| `missingPart` | Required part is missing from the file. | no |
+| `resourceLimit` | anydoc safety limit exceeded (size/depth/nodes). | no |
+| `tooLarge` | File exceeds `INDEXER_MAX_FILE_BYTES`. | no |
+| `io` | File could not be read. | yes |
+| `hosted` | Firecrawl Parse call failed (network, timeout, 5xx, ...). API key rejected, out of credits and invalid parse mode are treated as permanent. | transient failures only |
+| `invalidSourceUri` / `missingSource` / `invalidMeta` | `docsJob` source is malformed or missing. | no |
+| `indexer` | Any other unexpected error. | no |
+
+Automatic retry rules:
+
+- On claim, `attempts` is incremented by 1. A retryable failure puts the job back
+  to `queued` (with the error message kept on the row) as long as
+  `attempts < 3`. The claim increments `attempts` again, so up to 3 attempts total.
+- Non-retryable failures mark the job `failed` immediately.
+- There is no backoff; the queued job is picked up on the next poll.
+- Manual retry via `POST /jobs/:id/retry` gives a failed job another attempt
+  regardless of how many attempts it already has.
+
+## `docsJob` directory
+
+Postgres `jobs` is the source of truth for queue state; `docsJob` is the durable
+staging area for the original bytes. Default location:
+`~/.local/share/alexandria/docsJob` (or `$XDG_DATA_HOME/alexandria/docsJob`),
+overridable with `DOCS_JOB_DIR`.
+
+```
+docsJob/
+├── .tmp/
+│   └── <jobKey>/                  # staging while an upload is being written
+└── <jobKey>/                      # <jobKey> is a UUID generated on upload
+    ├── source.<ext>               # original file, lowercased extension (.bin if none/suspicious)
+    ├── meta.json
+    └── failed.json                # only present while the job is failed
+```
+
+`meta.json`:
+
+```json
+{
+  "docId": "vendor-agreement",
+  "collectionId": "contracts-2026",
+  "originalName": "Vendor Agreement.pdf",
+  "sha256": "9f2c...",
+  "size": 48123,
+  "enqueuedAt": "2026-12-22T15:04:05.123Z"
+}
+```
+
+`failed.json`:
+
+```json
+{
+  "code": "needsOcr",
+  "message": "needsOcr: pages 1 of 3 need OCR (page 1 of 3 needs OCR)",
+  "attempts": 1,
+  "failedAt": "2026-12-22T15:04:07.456Z"
+}
+```
+
+`jobs.source_uri` is `docsJob/<jobKey>/source.<ext>`. Only that relative form is
+accepted; path traversal (`..`, absolute paths, extra slashes) is rejected with
+`invalidSourceUri`.
+
+Consistency and cleanup:
+
+- **Enqueue**: write `source.<ext>` and `meta.json` under `.tmp/<jobKey>/`, `rename`
+  the folder to `<jobKey>/`, then insert the `jobs` row. If the insert fails the
+  folder is deleted.
+- **Worker**: resolves `source_uri` against `docsJob` and reads `meta.json` for the
+  original name and SHA-256; on success it deletes the folder. On crash mid-job, the job is requeued on startup and
+  reprocessed; `publishDocument` is idempotent, so no duplicates are created.
+- **Startup sweep** (`recoverStaleJobs`):
+  - requeues stale `running` jobs;
+  - removes `.tmp/*` entries older than 24 hours;
+  - removes `docsJob/<jobKey>/` folders older than 1 hour that are not referenced
+    by any `queued`, `running` or `failed` job (for example, leftovers from a crash
+    before enqueue, a failed cleanup after `done`, or jobs deleted with their
+    collection).
+- Failed folders are kept until a manual retry succeeds or someone removes them.
+
+## Configuration
+
+All variables are read from the environment (`.env` is loaded by Bun). When
+starting through the CLI, flags such as `--database-url`, `--model` or `--port`
+override the matching variable.
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `DATABASE_URL` | — (required) | Postgres owner connection (read/write). Used by the indexer. |
+| `INDEXER_PORT` | `3001` | HTTP port. |
+| `INDEXER_MAX_FILE_BYTES` | `52428800` (50 MiB) | Maximum upload/converted file size. The HTTP body limit adds 1 MiB for multipart overhead. |
+| `INDEXER_STALE_JOB_MINUTES` | `10` | Running jobs older than this are requeued on startup. `0` requeues every running job. |
+| `INDEXER_POLL_MS` | `1000` | Idle poll interval of the worker loop. |
+| `DOCS_JOB_DIR` | `~/.local/share/alexandria/docsJob` | Local staging directory. `~` is expanded. |
+| `LLM_MODEL` | unset | Model id. If unset, LLM enrichment is disabled. |
+| `LLM_CLIENT` | `OpenAICompatible` | One of `OpenAI`, `OpenAICompatible`, `Anthropic`, `Google`, `Meta`. |
+| `LLM_BASE_URL` | unset | Base URL. Required for `OpenAICompatible`. |
+| `LLM_API_KEY` | unset | API key. Required for `OpenAICompatible`; optional/pass-through for the SDK clients. |
+| `INDEXER_OCR` | unset (reject) | Set to `hosted` to send scanned PDFs to Firecrawl Parse. `off`/`false`/`reject` or unset keeps the default rejection. |
+| `INDEXER_OCR_PARSE_MODE` | `auto` | `auto` (text, fall back to OCR), `fast` (text only), `ocr` (OCR every page). |
+| `FIRECRAWL_API_KEY` | unset | Optional key for Firecrawl Parse (keyless works with lower limits). |
+| `FIRECRAWL_API_URL` | unset | Optional override for the Firecrawl Parse API base URL. |
+
+Invalid values (non-integer ports, unknown client, `LLM_CLIENT=OpenAICompatible`
+without base URL/key, bad `INDEXER_OCR_PARSE_MODE`, ...) make the process exit on
+startup with a clear error.
+
+## Database integration
+
+The indexer uses the owner connection (`DATABASE_URL`) and touches:
+
+- `jobs`: queue state (`queued` → `running` → `done` / `failed`), claimed FIFO by
+  `(created_at, id)` with `FOR UPDATE SKIP LOCKED`. `doc_id` has no FK because the
+  document does not exist yet. Deleting a collection cascades to its jobs.
+- `documents`: upserted in `publishDocument`; `source_uri` points at the
+  `docsJob` file that was processed and `source_hash` is its SHA-256.
+- `nodes`: fully replaced on each publish with the section tree.
+- `collections`: created, listed, updated and deleted through the `/collections`
+  endpoints; also read by `POST /jobs` to validate `collectionId`. Deleting a
+  collection cascades to its documents, nodes and jobs.
+
+Concurrency notes:
+
+- Run one worker loop per process (started by `src/indexer/index.ts`). Multiple
+  workers can safely claim different jobs thanks to `SKIP LOCKED`, but the queue
+  does not prevent two jobs from targeting the same `docId` at once — the last
+  publish wins. Upload sequentially per `docId` if that matters.
+- `POST /jobs` and the worker are decoupled: the HTTP handler only stages the file
+  and inserts the job, so uploads return immediately.
+
+## Code layout
+
+| File | Responsibility |
+| ---- | -------------- |
+| `index.ts` | Hono app and `/collections` + `/jobs` endpoints. Exports `createApp` for tests and `startIndexer` (recovery, worker, server, `stop()`). Also runs standalone via `import.meta.main`. |
+| `config.ts` | Environment parsing and defaults. |
+| `docsJob.ts` | Staging, resolving `source_uri`, `failed.json`, cleanup helpers. |
+| `convert.ts` | File → Markdown via anydoc, error classification, hosted OCR options. |
+| `structure.ts` | Markdown → section tree, flattening to `PublishNode[]`. |
+| `ai/providers.ts` | `getProvider` factory for the supported LLM clients and `LlmConfig`. |
+| `ai/gen.ts` | Card generation, node summaries, deterministic fallbacks. |
+| `worker.ts` | Job processing, retries, startup recovery, polling loop. Exports `processNextJob`, `processDocumentJob`, `recoverStaleJobs`, `startWorker`. |
+
+Shared types live in `src/types/`:
+
+| File | Contents |
+| ---- | -------- |
+| `docs.ts` | Zod schemas (`cardSchema`, `collectionSchema`, `nodeSchema`) and document/collection/node/section/publish types. |
+| `indexer.ts` | Jobs, indexer config/runtime, conversion, `docsJob`, structure parser and worker types. |
+| `ai.ts` | `Clients`, `LlmConfig`, provider and card/summary enrichment types. |
+| `cli.ts` | CLI flag and parse result types. |
+
+Reusable helpers live in `src/utils/`:
+
+| File | Contents |
+| ---- | -------- |
+| `errors.ts` | `messageOf` and `isUniqueViolation`. |
+| `text.ts` | `slugify`, `sanitizeForDb`, `truncate`. |
+| `async.ts` | `mapWithConcurrency`. |
+| `path.ts` | `expandHome`. |
+
+Indexer-only helpers live in `src/indexer/utils/`:
+
+| File | Contents |
+| ---- | -------- |
+| `ids.ts` | `generateDocId`, `parseJobId`. |
+| `http.ts` | `readJsonObject`. |
+| `tokens.ts` | `estimateTokens`. |
