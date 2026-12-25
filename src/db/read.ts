@@ -37,6 +37,21 @@ export async function listCollections(db: SQL): Promise<CollectionListItem[]> {
     return Array.from(rows);
 }
 
+export async function collectionExists(db: SQL, collectionId: string): Promise<boolean> {
+    const rows = await db`select 1 from collections where id = ${collectionId} limit 1`;
+    return rows.length > 0;
+}
+
+export async function documentExists(db: SQL, docId: string): Promise<boolean> {
+    const rows = await db`select 1 from documents where id = ${docId} limit 1`;
+    return rows.length > 0;
+}
+
+export async function nodeExists(db: SQL, docId: string, nodeId: string): Promise<boolean> {
+    const rows = await db`select 1 from nodes where doc_id = ${docId} and node_id = ${nodeId} limit 1`;
+    return rows.length > 0;
+}
+
 export async function getCollection(db: SQL, collectionId: string): Promise<CollectionDetails | null> {
     const [collection] = await db<CollectionInfo[]>`
         select id, name, description

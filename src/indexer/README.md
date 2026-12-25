@@ -362,7 +362,15 @@ to start without a valid `LLM_MODEL` configuration (see `LLM_*` below).
   nodes / ~12k characters per batch, max 4000 characters of text per node, up to 3
   concurrent batches). The model must return one short summary per `nodeId`; if any
   node is left without a summary, the enrichment fails.
-- Prompts ask the model to answer in the document's language.
+- Prompts ask the model to answer in the document's language and show the exact
+  JSON shape expected (`{name, summary, keywords}` for the card and
+  `{summaries: [{nodeId, summary}]}` for node summaries), so the model still
+  returns the right structure when the provider ignores `response_format`
+  schemas (the default for `OpenAICompatible`). Markdown code fences around the
+  JSON are stripped before validation.
+- Set `LLM_STRUCTURED_OUTPUTS=true` with `OpenAICompatible` to send the full
+  JSON schema in `response_format` (providers such as vLLM enforce it
+  server-side and the AI SDK warning disappears).
 - There is no deterministic fallback and failures are never swallowed. Any LLM
   failure raises an `LlmEnrichmentError` (`llm` code): transient errors (network,
   timeouts, 408/409/429/5xx) are retried by the worker, while permanent errors
@@ -497,6 +505,7 @@ override the matching variable.
 | `LLM_CLIENT` | `OpenAICompatible` | One of `OpenAI`, `OpenAICompatible`, `Anthropic`, `Google`, `Meta`. |
 | `LLM_BASE_URL` | unset | Base URL. Required for `OpenAICompatible`. |
 | `LLM_API_KEY` | unset | API key. Required for `OpenAICompatible`; optional/pass-through for the SDK clients. |
+| `LLM_STRUCTURED_OUTPUTS` | `false` | For `OpenAICompatible`: set to `true` when the server supports `response_format` with JSON schema (e.g. vLLM). |
 | `INDEXER_OCR` | unset (reject) | Set to `hosted` to send scanned PDFs to Firecrawl Parse. `off`/`false`/`reject` or unset keeps the default rejection. |
 | `INDEXER_OCR_PARSE_MODE` | `auto` | `auto` (text, fall back to OCR), `fast` (text only), `ocr` (OCR every page). |
 | `FIRECRAWL_API_KEY` | unset | Optional key for Firecrawl Parse (keyless works with lower limits). |

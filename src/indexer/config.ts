@@ -1,5 +1,6 @@
 import type { Clients, LlmConfig } from "@/types/ai";
 import type { HostedOcrOptions, IndexerConfig, ParseMode } from "@/types/indexer";
+import { parseBoolean, parseInteger } from "@/utils/env";
 import { resolveDocsJobDir } from "./docsJob";
 
 export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
@@ -7,26 +8,6 @@ export const DEFAULT_INDEXER_PORT = 3001;
 
 const CLIENTS: readonly Clients[] = ["OpenAI", "OpenAICompatible", "Anthropic", "Google", "Meta"];
 const PARSE_MODES: readonly ParseMode[] = ["auto", "fast", "ocr"];
-
-function parseInteger(
-    raw: string | undefined,
-    fallback: number,
-    name: string,
-    bounds: { min: number; max?: number },
-): number {
-    const trimmed = raw?.trim();
-    if (!trimmed) {
-        return fallback;
-    }
-    if (!/^\d+$/.test(trimmed)) {
-        throw new Error(`${name} must be an integer, got "${raw}"`);
-    }
-    const value = Number(trimmed);
-    if (!Number.isSafeInteger(value) || value < bounds.min || (bounds.max !== undefined && value > bounds.max)) {
-        throw new Error(`${name} is out of range: ${raw}`);
-    }
-    return value;
-}
 
 function loadLlmConfig(env: Record<string, string | undefined>): LlmConfig {
     const model = env.LLM_MODEL?.trim();
@@ -50,6 +31,9 @@ function loadLlmConfig(env: Record<string, string | undefined>): LlmConfig {
         model,
         ...(baseUrl ? { baseUrl } : {}),
         ...(apiKey ? { apiKey } : {}),
+        ...(client === "OpenAICompatible"
+            ? { structuredOutputs: parseBoolean(env.LLM_STRUCTURED_OUTPUTS, false, "LLM_STRUCTURED_OUTPUTS") }
+            : {}),
     };
 }
 

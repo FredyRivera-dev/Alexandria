@@ -1,0 +1,33 @@
+# Integrations
+
+Guides for connecting external clients and tools to Alexandria's document index.
+
+All guides assume the MCP server is running locally with its default settings:
+
+- Endpoint: `http://127.0.0.1:3002/mcp` (Streamable HTTP)
+- CLI: `bun run start-mcp` or `alexandria mcp up`
+- Database: Postgres with at least one published document, reached through
+  `READER_DATABASE_URL` (read-only role)
+
+The MCP server is independent from the indexer HTTP API: it only reads committed
+rows from Postgres and does not need the indexer process to be running.
+
+## Available guides
+
+| Guide | Client |
+| ----- | ------ |
+| [opencode.md](opencode.md) | OpenCode V2 |
+| [ai-sdk.md](ai-sdk.md) | Vercel AI SDK (`@ai-sdk/mcp` + `@ai-sdk/openai-compatible`) |
+
+## Adding a guide
+
+Create one Markdown file per client in this folder and add it to the table above.
+Keep each guide focused on:
+
+1. Prerequisites (running MCP server, configuration).
+2. How to register the server in the client.
+3. Which tools are exposed and how to use them.
+4. Troubleshooting the common local connection problems.
+
+For the server's own API, configuration variables and remote-bind options, see
+[`src/mcp/README.md`](../src/mcp/README.md).

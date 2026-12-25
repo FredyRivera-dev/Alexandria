@@ -5,8 +5,12 @@ import { createGoogle } from "@ai-sdk/google";
 import { createMeta } from "@ai-sdk/meta";
 import type { Clients, TextProvider } from "@/types/ai";
 
-export function getProvider(client: Clients,
-    baseUrl: string | undefined, apiKey: string | undefined): TextProvider {
+export function getProvider(
+    client: Clients,
+    baseUrl: string | undefined,
+    apiKey: string | undefined,
+    supportsStructuredOutputs = false,
+): TextProvider {
     const options = {
         ...(baseUrl && { baseURL: baseUrl }),
         ...(apiKey && { apiKey }),
@@ -32,7 +36,8 @@ export function getProvider(client: Clients,
             return createOpenAICompatible({
                 baseURL: baseUrl,
                 apiKey: apiKey,
-                name: 'openai-compatible'
+                name: "openai-compatible",
+                ...(supportsStructuredOutputs ? { supportsStructuredOutputs: true } : {}),
             });
 
         default:

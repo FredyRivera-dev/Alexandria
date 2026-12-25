@@ -1,22 +1,25 @@
 #!/usr/bin/env bun
 import { intro, log, outro } from "@clack/prompts";
-import type { IndexerUpFlags, ParseResult } from "@/types/cli";
+import type { IndexerUpFlags, McpUpFlags, ParseResult } from "@/types/cli";
 import { messageOf } from "@/utils/errors";
 import { loadIndexerConfig } from "./indexer/config";
 import { startIndexer } from "./indexer/index";
+import { loadMcpConfig } from "./mcp/config";
+import { startMcpServer } from "./mcp/index";
 
-const ROOT_HELP = `Alexandria — document indexing CLI
+const ROOT_HELP = `Alexandria — document indexing and MCP CLI
 
 Usage:
   alexandria <command> [options]
 
 Commands:
   indexer up [options]   Start the indexer HTTP API and worker
+  mcp up [options]       Start the standalone MCP server (read-only)
 
 Options:
   -h, --help             Show help
 
-Run "alexandria indexer up --help" for command options.`;
+Run "alexandria indexer up --help" or "alexandria mcp up --help" for command options.`;
 
 const INDEXER_HELP = `Manage the Alexandria indexer
 
@@ -53,7 +56,41 @@ Examples:
 The remaining settings (OCR, file limits, docsJob dir, ...) come from environment
 variables. See src/indexer/README.md for the full list.`;
 
-const VALUE_FLAGS = new Set(["--database-url", "--model", "--client", "--base-url", "--api-key", "--port"]);
+const MCP_HELP = `Manage the Alexandria MCP server
+
+Usage:
+  alexandria mcp <command> [options]
+
+Commands:
+  up [options]   Start the standalone MCP server (Streamable HTTP)
+
+Run "alexandria mcp up --help" for command options.`;
+
+const MCP_UP_HELP = `Usage:
+  alexandria mcp up [options]
+
+Starts the standalone MCP server (Streamable HTTP) using the read-only Postgres
+role. It is independent from the indexer HTTP API and does not require the
+indexer to be running. Flags override environment variables (and .env); any
+option not passed as a flag falls back to the existing configuration.
+
+Options:
+  --reader-database-url <url>  Postgres read-only connection string (default: READER_DATABASE_URL)
+  --port <port>                HTTP port (default: MCP_PORT or 3002)
+  --host <host>                Bind address (default: MCP_HOST or 127.0.0.1)
+  -h, --help                   Show this help
+
+Host and Origin headers are validated against localhost by default. When binding
+to another interface, set MCP_ALLOWED_HOSTS (and MCP_ALLOWED_ORIGINS if needed).
+
+Examples:
+  alexandria mcp up
+  alexandria mcp up --reader-database-url postgres://alexandria_reader:change-me@127.0.0.1:5432/alexandria --port 3002
+
+See src/mcp/README.md for the tools and full configuration.`;
+
+const INDEXER_VALUE_FLAGS = new Set(["--database-url", "--model", "--client", "--base-url", "--api-key", "--port"]);
+const MCP_VALUE_FLAGS = new Set(["--reader-database-url", "--port", "--host"]);
 
 export function parseIndexerUpArgs(args: string[]): ParseResult<IndexerUpFlags> {
     const flags: IndexerUpFlags = { help: false };
@@ -76,7 +113,7 @@ export function parseIndexerUpArgs(args: string[]): ParseResult<IndexerUpFlags> 
             }
         }
 
-        if (!VALUE_FLAGS.has(name)) {
+        if (!INDEXER_VALUE_FLAGS.has(name)) {
             return {
                 ok: false,
                 error: arg.startsWith("-") ? `Unknown option: ${arg}` : `Unexpected argument: ${arg}`,
@@ -149,6 +186,82 @@ export function indexerEnvFromFlags(
     return env;
 }
 
+export function parseMcpUpArgs(args: string[]): ParseResult<McpUpFlags> {
+    const flags: McpUpFlags = { help: false };
+
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i]!;
+
+        if (arg === "--help" || arg === "-h") {
+            flags.help = true;
+            continue;
+        }
+
+        let name = arg;
+        let inlineValue: string | undefined;
+        if (arg.startsWith("--")) {
+            const eq = arg.indexOf("=");
+            if (eq !== -1) {
+                name = arg.slice(0, eq);
+                inlineValue = arg.slice(eq + 1);
+            }
+        }
+
+        if (!MCP_VALUE_FLAGS.has(name)) {
+            return {
+                ok: false,
+                error: arg.startsWith("-") ? `Unknown option: ${arg}` : `Unexpected argument: ${arg}`,
+            };
+        }
+
+        let value = inlineValue;
+        if (value === undefined) {
+            const next = args[i + 1];
+            if (next === undefined || next.startsWith("-")) {
+                return { ok: false, error: `${name} requires a value` };
+            }
+            value = next;
+            i++;
+        }
+        value = value.trim();
+        if (!value) {
+            return { ok: false, error: `${name} requires a non-empty value` };
+        }
+
+        switch (name) {
+            case "--reader-database-url":
+                flags.readerDatabaseUrl = value;
+                break;
+            case "--port":
+                flags.port = value;
+                break;
+            case "--host":
+                flags.host = value;
+                break;
+        }
+    }
+
+    return { ok: true, value: flags };
+}
+
+/** Builds the env overlay passed to loadMcpConfig; flags take precedence over env. */
+export function mcpEnvFromFlags(
+    flags: McpUpFlags,
+    baseEnv: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+    const env = { ...baseEnv };
+    if (flags.readerDatabaseUrl !== undefined) {
+        env.READER_DATABASE_URL = flags.readerDatabaseUrl;
+    }
+    if (flags.port !== undefined) {
+        env.MCP_PORT = flags.port;
+    }
+    if (flags.host !== undefined) {
+        env.MCP_HOST = flags.host;
+    }
+    return env;
+}
+
 function errorLog(message: string): void {
     log.error(message, { output: process.stderr });
 }
@@ -209,6 +322,61 @@ export async function runIndexerUp(args: string[]): Promise<number> {
     return 0;
 }
 
+export async function runMcpUp(args: string[]): Promise<number> {
+    const parsed = parseMcpUpArgs(args);
+    if (!parsed.ok) {
+        errorLog(parsed.error);
+        console.error(`\n${MCP_UP_HELP}`);
+        return 1;
+    }
+    if (parsed.value.help) {
+        console.log(MCP_UP_HELP);
+        return 0;
+    }
+
+    let config: ReturnType<typeof loadMcpConfig>;
+    try {
+        config = loadMcpConfig(mcpEnvFromFlags(parsed.value));
+    } catch (error) {
+        errorLog(messageOf(error));
+        return 1;
+    }
+
+    intro("Alexandria MCP server");
+    let running: Awaited<ReturnType<typeof startMcpServer>>;
+    try {
+        running = await startMcpServer(config);
+    } catch (error) {
+        errorLog(`Could not start MCP server: ${messageOf(error)}`);
+        outro("MCP server not started");
+        return 1;
+    }
+
+    log.success(`MCP endpoint listening on http://${config.hostname}:${running.server.port}/mcp`);
+    log.info("Read-only Postgres role; independent from the indexer HTTP API.");
+    log.info(`Host allowlist: ${config.allowedHosts.join(", ")}`);
+    log.info("Press Ctrl+C to stop.");
+
+    await new Promise<void>((resolve) => {
+        let stopping = false;
+        const shutdown = () => {
+            if (stopping) {
+                return;
+            }
+            stopping = true;
+            log.info("Stopping MCP server...");
+            void running.stop().finally(() => {
+                outro("MCP server stopped");
+                resolve();
+            });
+        };
+        process.once("SIGINT", shutdown);
+        process.once("SIGTERM", shutdown);
+    });
+
+    return 0;
+}
+
 export async function runCli(argv: string[]): Promise<number> {
     const [command, ...rest] = argv;
 
@@ -234,6 +402,26 @@ export async function runCli(argv: string[]): Promise<number> {
         }
         errorLog(`Unknown indexer command: ${subcommand}`);
         console.error(`\n${INDEXER_HELP}`);
+        return 1;
+    }
+
+    if (command === "mcp") {
+        const [subcommand, ...subArgs] = rest;
+
+        if (subcommand === "up") {
+            return runMcpUp(subArgs);
+        }
+        if (subcommand === "--help" || subcommand === "-h") {
+            console.log(MCP_HELP);
+            return 0;
+        }
+        if (subcommand === undefined) {
+            errorLog("Missing mcp command");
+            console.error(`\n${MCP_HELP}`);
+            return 1;
+        }
+        errorLog(`Unknown mcp command: ${subcommand}`);
+        console.error(`\n${MCP_HELP}`);
         return 1;
     }
 

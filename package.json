@@ -10,7 +10,10 @@
   "scripts": {
     "dev": "bun --watch run src/index.ts indexer up",
     "dev-server-indexer": "bun run --hot src/indexer/index.ts",
+    "dev-mcp": "bun --watch run src/index.ts mcp up",
+    "dev-server-mcp": "bun run --hot src/mcp/index.ts",
     "start": "bun run src/index.ts indexer up",
+    "start-mcp": "bun run src/index.ts mcp up",
     "typecheck": "bun check",
     "build": "bun build src/index.ts --outdir dist --target bun",
     "db:up": "docker compose -f docker/docker-compose.db.yml up -d --wait",

@@ -8,10 +8,11 @@ export type LlmConfig = {
     model: string;
     baseUrl?: string;
     apiKey?: string;
+    structuredOutputs?: boolean;
 };
 
 export type TextProvider = {
-    languageModel: (modelId: string) => LanguageModel;
+    languageModel: (modelId: string) => Exclude<LanguageModel, string>;
 };
 
 export type CardInput = {

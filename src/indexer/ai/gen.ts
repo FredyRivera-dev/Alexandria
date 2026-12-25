@@ -1,23 +1,38 @@
-import { generateText, Output, type LanguageModel } from "ai";
+import {
+    extractJsonMiddleware,
+    generateText,
+    NoObjectGeneratedError,
+    Output,
+    wrapLanguageModel,
+    type LanguageModel,
+} from "ai";
 import { basename, extname } from "node:path";
 import { z } from "zod";
 import type { CardInput, LlmConfig, SummaryCandidate, SummaryOptions } from "@/types/ai";
 import { cardSchema, type Card, type SectionNode } from "@/types/docs";
 import { mapWithConcurrency } from "@/utils/async";
 import { messageOf } from "@/utils/errors";
-import { sanitizeForDb } from "@/utils/text";
+import { sanitizeForDb, truncate } from "@/utils/text";
 import { getProvider } from "./providers";
 
 const CARD_INSTRUCTIONS = `You create catalog cards for documents in a knowledge base.
-Use the document's own language. Return:
-- name: a concise, descriptive title of at most 8 words.
-- summary: a plain-text summary of 2 to 4 sentences describing what the document covers.
-- keywords: 5 to 10 short keywords and aliases, without duplicates.
+Use the document's own language. Respond with a single JSON object and nothing else, using exactly this shape:
+{
+  "name": "concise, descriptive title of at most 8 words",
+  "summary": "plain-text summary of 2 to 4 sentences describing what the document covers",
+  "keywords": ["5 to 10 short keywords and aliases, without duplicates"]
+}
 Only use facts supported by the supplied content.`;
 
 const SUMMARY_INSTRUCTIONS = `You summarize sections of a document for a navigation index.
-Use the document's language. For every nodeId in the input, return a concise plain-text summary of 1 to 2 sentences (at most 35 words) saying what the section covers.
+Use the document's language. For every nodeId in the input, write a concise plain-text summary of 1 to 2 sentences (at most 35 words) saying what the section covers.
 Do not use markdown, bullets or line breaks. Do not invent information.
+Respond with a single JSON object and nothing else, using exactly this shape:
+{
+  "summaries": [
+    { "nodeId": "the exact nodeId from the input", "summary": "concise plain-text summary of the section" }
+  ]
+}
 Return one entry for every nodeId and no others.`;
 
 const summariesOutputSchema = z.object({
@@ -48,9 +63,36 @@ function isRetryableLlmError(error: unknown): boolean {
     return true;
 }
 
+/** Extracts the JSON object from model output that may include prose or markdown fences. */
+function extractJsonObjectText(text: string): string {
+    const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const candidate = (fenced?.[1] ?? text).trim();
+    const start = candidate.indexOf("{");
+    const end = candidate.lastIndexOf("}");
+    return start !== -1 && end > start ? candidate.slice(start, end + 1) : candidate;
+}
+
+function describeLlmError(error: unknown): string {
+    const message = messageOf(error);
+    if (!NoObjectGeneratedError.isInstance(error) || !error.text) {
+        return message;
+    }
+    const response = truncate(sanitizeForDb(error.text).replace(/\s+/g, " ").trim(), 400);
+    return `${message} (response: ${response})`;
+}
+
 function createModel(config: LlmConfig): LanguageModel {
     try {
-        return getProvider(config.client, config.baseUrl, config.apiKey).languageModel(config.model);
+        const model = getProvider(
+            config.client,
+            config.baseUrl,
+            config.apiKey,
+            config.structuredOutputs,
+        ).languageModel(config.model);
+        return wrapLanguageModel({
+            model,
+            middleware: extractJsonMiddleware({ transform: extractJsonObjectText }),
+        });
     } catch (error) {
         throw new LlmEnrichmentError(`Could not create LLM provider "${config.client}": ${messageOf(error)}`, {
             retryable: false,
@@ -153,7 +195,7 @@ export async function generateDocumentCard(input: CardInput, config: LlmConfig):
         if (error instanceof LlmEnrichmentError) {
             throw error;
         }
-        throw new LlmEnrichmentError(`Document card generation failed: ${messageOf(error)}`, {
+        throw new LlmEnrichmentError(`Document card generation failed: ${describeLlmError(error)}`, {
             retryable: isRetryableLlmError(error),
             cause: error,
         });
@@ -232,7 +274,7 @@ export async function generateNodeSummaries(
                 prompt: `Sections to summarize (JSON):\n${JSON.stringify(batch)}`,
             }));
         } catch (error) {
-            throw new LlmEnrichmentError(`Node summary batch failed: ${messageOf(error)}`, {
+            throw new LlmEnrichmentError(`Node summary batch failed: ${describeLlmError(error)}`, {
                 retryable: isRetryableLlmError(error),
                 cause: error,
             });

@@ -8,4 +8,11 @@ export type IndexerUpFlags = {
     port?: string;
 };
 
+export type McpUpFlags = {
+    help: boolean;
+    readerDatabaseUrl?: string;
+    port?: string;
+    host?: string;
+};
+
 export type ParseResult<T> = { ok: true; value: T } | { ok: false; error: string };
