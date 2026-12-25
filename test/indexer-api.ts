@@ -61,8 +61,7 @@ export async function waitForJob(id: number) {
 }
 
 if (import.meta.main) {
-    // /path/to/document.pdf
-    const filePath = "/home/fredy/Descargas/constitucion_de_la_republica_del_salvador_1983.pdf"; 
+    const filePath = "/path/to/document.pdf"; 
     const collectionId = `example-${Date.now().toString(36)}`;
 
     console.log("collection:", await createCollection(collectionId, "Example Collection"));
