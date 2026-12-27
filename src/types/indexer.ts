@@ -48,6 +48,7 @@ export type IndexerConfig = {
     pollIntervalMs: number;
     llm: LlmConfig;
     ocr: HostedOcrOptions | null;
+    maxNodeChars: number;
 };
 
 export type IndexerAppDeps = {
@@ -69,6 +70,18 @@ export type JsonObjectResult = { ok: true; value: Record<string, unknown> } | { 
 export type ConvertErrorKind = "permanent" | "retryable" | "needsOcr";
 export type ParseMode = "auto" | "fast" | "ocr";
 
+/** Origin of the converted Markdown, used to decide how much to trust its headings. */
+export type ConversionOrigin = "document" | "markdown" | "pdf";
+
+/**
+ * Format-agnostic content block:
+ * - native documents yield heading blocks directly from their structural model;
+ * - everything else is represented as content blocks (paragraphs, tables, ...).
+ */
+export type ConvertedBlock =
+    | { kind: "heading"; level: number; text: string }
+    | { kind: "content"; markdown: string };
+
 export type HostedOcrOptions = {
     parseMode: ParseMode;
     apiKey?: string;
@@ -87,6 +100,23 @@ export type ConvertDocumentOptions = {
 export type ConversionResult = {
     markdown: string;
     format: string;
+    origin: ConversionOrigin;
+    /** Native structured blocks for document-model conversions; null for Markdown/PDF. */
+    blocks: ConvertedBlock[] | null;
+    /** Whether hosted OCR was used for the conversion. */
+    ocr: boolean;
+};
+
+/** Signals about the source used to decide whether the section outline needs LLM review. */
+export type StructureContext = {
+    origin: ConversionOrigin;
+    ocr?: boolean;
+    format?: string;
+};
+
+export type StructureAssessment = {
+    needsReview: boolean;
+    reasons: string[];
 };
 
 // docsJob staging
@@ -126,6 +156,20 @@ export type ResolvedQueuedDocument = {
 export type BuildSectionTreeOptions = {
     fallbackTitle: string;
     maxChunkChars?: number;
+    maxNodeChars?: number;
+    chunk?: boolean;
+};
+
+export type BuildSectionTreeFromBlocksOptions = {
+    fallbackTitle: string;
+    markdown?: string;
+    maxNodeChars?: number;
+    chunk?: boolean;
+};
+
+export type ChunkSectionTreeOptions = {
+    maxNodeChars?: number;
+    markdown?: string;
 };
 
 export type RawNode = {
@@ -152,6 +196,7 @@ export type WorkerOptions = {
     ocr?: HostedOcrOptions | null;
     maxAttempts?: number;
     maxFileBytes?: number;
+    maxNodeChars?: number;
     pollIntervalMs?: number;
 };
 

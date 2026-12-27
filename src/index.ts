@@ -40,8 +40,8 @@ the existing configuration.
 
 Options:
   --database-url <url>  Postgres owner connection string (default: DATABASE_URL)
-  --model <id>          LLM model for document cards and node summaries
-                        (required; default: LLM_MODEL)
+  --model <id>          LLM model for document cards (incl. detected language),
+                        outline review and node summaries (required; default: LLM_MODEL)
   --client <name>       LLM client: OpenAI | OpenAICompatible | Anthropic | Google | Meta
                         (default: LLM_CLIENT or OpenAICompatible)
   --base-url <url>      LLM API base URL (required for OpenAICompatible; default: LLM_BASE_URL)
@@ -53,8 +53,8 @@ Examples:
   alexandria indexer up --database-url postgres://postgres:postgres@127.0.0.1:5432/alexandria --client OpenAI --model gpt-4o-mini
   alexandria indexer up --model llama3.2 --base-url http://127.0.0.1:11434/v1 --api-key dummy
 
-The remaining settings (OCR, file limits, docsJob dir, ...) come from environment
-variables. See src/indexer/README.md for the full list.`;
+The remaining settings (OCR, file limits, node size, docsJob dir, ...) come from
+environment variables. See src/indexer/README.md for the full list.`;
 
 const MCP_HELP = `Manage the Alexandria MCP server
 

@@ -80,31 +80,40 @@ OpenCode exposes MCP tools as `<server>_<tool>` (or under
 | Tool | Input | Purpose |
 | ---- | ----- | ------- |
 | `alexandria_list_collections` | none | List collections and document counts. Start here. |
-| `alexandria_get_collection` | `collection_id` | Get a collection's document cards (`id`, `name`, `summary`, `keywords`). |
-| `alexandria_get_document_outline` | `doc_id`, optional `node_id` | List top-level outline nodes, or the direct children of `node_id`. |
-| `alexandria_read_section` | `doc_id`, `node_id` | Read a section's Markdown text and its direct children. |
-| `alexandria_find_documents` | `collection_id`, `query`, optional `limit` | Full-text search over document cards. |
-| `alexandria_find_in_document` | `doc_id`, `query`, optional `limit` | Full-text search over sections of one document. |
+| `alexandria_get_collection` | `collection_id` | Get a collection's compact document cards (`id`, `name`, `summary`, `keywords`, `language`). |
+| `alexandria_get_document_outline` | `doc_id`, optional `node_id`, optional `depth` (1–5, default 1), optional `max_nodes` (1–500, default 150) | Get a bounded outline subtree: top-level nodes, or the direct children of `node_id`. `truncated`/`total` report missing nodes. |
+| `alexandria_read_section` | `doc_id`, `node_id`, optional `max_chars` (200–50000, default 12000) | Read a section's Markdown text slice plus its direct children metadata. |
+| `alexandria_find_documents` | `collection_id`, `query`, optional `limit` | Language-aware full-text search over document cards in a collection. |
+| `alexandria_find_in_collection` | `collection_id`, `query`, optional `limit` | Language-aware full-text search over all sections in a collection. |
+| `alexandria_find_in_document` | `doc_id`, `query`, optional `limit` | Language-aware full-text search over sections of one document. |
 
 Typical navigation flow:
 
 ```text
 list_collections
   -> get_collection(collection_id)
-       -> get_document_outline(doc_id)
+       -> find_in_collection(collection_id, query)       # when looking for a topic
+            -> read_section(doc_id, node_id)
+       -> get_document_outline(doc_id, depth=2)          # when browsing a document
             -> get_document_outline(doc_id, node_id)
-                 -> read_section(doc_id, node_id)
+                 -> read_section(doc_id, node_id, max_chars=...)
 ```
 
 Example prompts:
 
 - "List the collections in Alexandria."
-- "Search the `laws` collection for documents about due process."
-- "Show me the outline of document `<doc_id>`."
+- "Search the `laws` collection for sections about due process."
+- "Show me the outline of document `<doc_id>` two levels deep."
 - "Read section `<node_id>` of document `<doc_id>`."
+- "Which document in the `manuals` collection mentions quarterly calibration?"
 
-All tools are read-only. `get_document_outline` returns metadata and summaries
-but never section text; use `read_section` to read a node's content.
+All tools are read-only. `get_document_outline` returns a compact tree with
+`summary`, `structure`, `tokenCount` and `hasChildren` (no text), bounded by
+`depth`/`max_nodes`; use `read_section` to read a node's content, bounded by
+`max_chars`. Search hits are compact too: each has a short `snippet` with matches
+marked by `**` and `path` (ancestor titles) so you can call `read_section` only
+for the hits that matter. Search terms are stemmed in each document's detected
+`language`.
 
 ## Troubleshooting
 
@@ -114,6 +123,7 @@ but never section text; use `read_section` to read a node's content.
 | `403` or host/origin rejection | Use `http://127.0.0.1:3002/mcp` or `localhost`. If binding `MCP_HOST=0.0.0.0`, also set `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS` to the hostnames you connect with. |
 | `opencode mcp list` shows `needs authentication` | Alexandria has no OAuth. Set `"oauth": false` on the `alexandria` server entry. |
 | Tools connect but return no documents | Postgres is reachable but empty, or the document is still queued/failed. Check `GET /jobs/:id` on the indexer API (`http://localhost:3001`). |
+| Search misses accented/stemmed words or new `language` fields are missing | The database predates language-aware search or documents were indexed before it. Run `db/migrations/001_language_and_search.sql`, re-apply `db/roles.sql`, and reindex. |
 | Server fails at startup | `READER_DATABASE_URL` is missing or invalid, or the read-only role was not created. See `src/mcp/README.md`. |
 
 The MCP server binds `127.0.0.1` by default and uses the read-only

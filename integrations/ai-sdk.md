@@ -1,7 +1,7 @@
 # Vercel AI SDK
 
 The [AI SDK](https://ai-sdk.dev) can connect to Alexandria's MCP server with
-`@ai-sdk/mcp` and expose the six read-only tools to `generateText`, `streamText`
+`@ai-sdk/mcp` and expose the seven read-only tools to `generateText`, `streamText`
 or an agent. Any AI SDK language model works; the example below uses
 `@ai-sdk/openai-compatible` so it runs against vLLM or any other OpenAI-compatible
 endpoint.
@@ -57,15 +57,16 @@ const mcpClient = await createMCPClient({
 });
 
 try {
-  // Discovers all six Alexandria tools with their input schemas.
+  // Discovers all seven Alexandria tools with their input schemas.
   const tools = await mcpClient.tools();
 
   const { text, steps } = await generateText({
     model: provider(process.env.LLM_MODEL ?? "your-tool-calling-model"),
     system:
       "You answer questions using the Alexandria document index. " +
-      "Start with list_collections, then get_collection, get_document_outline and read_section. " +
-      "Use find_documents and find_in_document to search.",
+      "Start with list_collections, then get_collection and find_in_collection to locate material. " +
+      "Use get_document_outline (with depth/max_nodes) and read_section (with max_chars) to read. " +
+      "Use find_documents and find_in_document for narrower searches.",
     prompt: "Which documents are in Alexandria? Summarize the most relevant one.",
     tools,
     stopWhen: stepCountIs(10),
@@ -87,9 +88,16 @@ Key points:
 - `transport: { type: "http", url }` uses Streamable HTTP, the transport Alexandria
   serves at `/mcp`. No headers or OAuth are needed for the local endpoint.
 - `stopWhen: stepCountIs(10)` lets the model call several tools in sequence (for
-  example `list_collections` → `get_collection` → `get_document_outline` →
-  `read_section`). Without a loop condition, `generateText` stops after the first
-  tool call.
+  example `list_collections` → `get_collection` → `find_in_collection` →
+  `read_section`, or `get_document_outline` with `depth`/`max_nodes` to browse a
+  tree). Without a loop condition, `generateText` stops after the first tool call.
+- Responses are compact: document cards include the detected `language`, outline
+  nodes omit null optionals and document metadata, `get_document_outline` reports
+  `total`/`truncated`, `read_section` reports `textLength`/`truncated`, and search
+  hits carry a short `snippet` (matches marked with `**`) plus an ancestor `path`
+  instead of full text.
+- Search tools (`find_documents`, `find_in_document`, `find_in_collection`) are
+  language-aware and use the document's detected language for stemming.
 - Always close the client with `mcpClient.close()` when the request finishes.
 - For streaming, pass the same `tools` to `streamText` and close the client in
   its `onEnd` callback.
@@ -118,8 +126,9 @@ const tools = await mcpClient.tools({
         ),
       }),
     },
-    // Add the other tools you need (get_collection, get_document_outline,
-    // read_section, find_documents, find_in_document).
+    // Add the other tools you need: get_collection (cards include language),
+    // get_document_outline (optional depth/max_nodes), read_section (optional
+    // max_chars), find_documents, find_in_document and find_in_collection.
   },
 });
 ```

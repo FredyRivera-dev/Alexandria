@@ -15,6 +15,7 @@ export const documentCardSchema = z.object({
     name: z.string(),
     summary: z.string(),
     keywords: z.array(z.string()),
+    language: z.string(),
 });
 
 export const collectionDetailsSchema = collectionInfoSchema.extend({
@@ -29,41 +30,51 @@ export const documentHeaderSchema = z.object({
     id: z.string(),
     name: z.string(),
     summary: z.string(),
+    language: z.string(),
 });
 
 export const outlineNodeSchema = z.object({
     nodeId: z.string(),
-    parentId: z.string().nullable(),
-    position: z.number().int().nonnegative(),
-    depth: z.number().int().nonnegative(),
     title: z.string(),
-    summary: z.string().nullable(),
-    structure: z.string().nullable(),
-    startIndex: z.number().int().nonnegative().nullable(),
-    endIndex: z.number().int().nonnegative().nullable(),
-    tokenCount: z.number().int().nonnegative().nullable(),
+    summary: z.string().optional(),
+    structure: z.string().optional(),
+    tokenCount: z.number().int().nonnegative().optional(),
     hasChildren: z.boolean(),
-    docName: z.string(),
-    docDescription: z.string(),
+});
+
+export const outlineTreeNodeSchema = outlineNodeSchema.extend({
+    get children(): z.ZodOptional<z.ZodArray<typeof outlineTreeNodeSchema>> {
+        return z.array(outlineTreeNodeSchema).optional();
+    },
 });
 
 export const documentOutlineSchema = z.object({
     document: documentHeaderSchema,
-    nodes: z.array(outlineNodeSchema),
+    nodes: z.array(outlineTreeNodeSchema),
+    truncated: z.boolean(),
+    total: z.number().int().nonnegative(),
 });
 
 export const sectionSchema = outlineNodeSchema.extend({
-    text: z.string().nullable(),
+    text: z.string().optional(),
+    textLength: z.number().int().nonnegative(),
+    truncated: z.boolean(),
     children: z.array(outlineNodeSchema),
 });
 
 export const nodeSearchHitSchema = z.object({
     nodeId: z.string(),
-    parentId: z.string().nullable(),
-    depth: z.number().int().nonnegative(),
     title: z.string(),
-    summary: z.string().nullable(),
-    tokenCount: z.number().int().nonnegative().nullable(),
+    summary: z.string().optional(),
+    structure: z.string().optional(),
+    tokenCount: z.number().int().nonnegative().optional(),
+    snippet: z.string(),
+    path: z.array(z.string()),
+});
+
+export const collectionSearchHitSchema = nodeSearchHitSchema.extend({
+    docId: z.string(),
+    docName: z.string(),
 });
 
 export const findDocumentsOutputSchema = z.object({
@@ -72,4 +83,8 @@ export const findDocumentsOutputSchema = z.object({
 
 export const findInDocumentOutputSchema = z.object({
     hits: z.array(nodeSearchHitSchema),
+});
+
+export const findInCollectionOutputSchema = z.object({
+    hits: z.array(collectionSearchHitSchema),
 });

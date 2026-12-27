@@ -76,13 +76,14 @@ export async function publishDocument(db: SQL, input: PublishDocumentInput): Pro
 
     await db.begin(async (tx) => {
         await tx`
-            insert into documents (id, collection_id, name, summary, keywords, source_uri, source_hash)
+            insert into documents (id, collection_id, name, summary, keywords, language, source_uri, source_hash)
             values (
                 ${input.id},
                 ${input.collectionId},
                 ${input.name},
                 ${input.summary},
                 ${tx.array(keywords, "TEXT")},
+                ${input.language},
                 ${input.sourceUri},
                 ${input.sourceHash}
             )
@@ -91,6 +92,7 @@ export async function publishDocument(db: SQL, input: PublishDocumentInput): Pro
                 name = excluded.name,
                 summary = excluded.summary,
                 keywords = excluded.keywords,
+                language = excluded.language,
                 source_uri = excluded.source_uri,
                 source_hash = excluded.source_hash,
                 updated_at = now()
@@ -103,6 +105,8 @@ export async function publishDocument(db: SQL, input: PublishDocumentInput): Pro
                 insert into nodes (
                     doc_id,
                     node_id,
+                    collection_id,
+                    language,
                     parent_id,
                     position,
                     depth,
@@ -112,11 +116,14 @@ export async function publishDocument(db: SQL, input: PublishDocumentInput): Pro
                     structure,
                     start_index,
                     end_index,
-                    token_count
+                    token_count,
+                    search_vector
                 )
                 select
                     cast(${input.id} as text),
                     n."nodeId",
+                    cast(${input.collectionId} as text),
+                    cast(${input.language} as text),
                     n."parentId",
                     n.position,
                     n.depth,
@@ -126,7 +133,13 @@ export async function publishDocument(db: SQL, input: PublishDocumentInput): Pro
                     n.structure,
                     n."startIndex",
                     n."endIndex",
-                    n."tokenCount"
+                    n."tokenCount",
+                    setweight(to_tsvector(alexandria_ts_config(${input.language}), coalesce(n.title, '')), 'A')
+                    || setweight(
+                        to_tsvector(alexandria_ts_config(${input.language}), coalesce(n.summary, '')),
+                        'B'
+                    )
+                    || to_tsvector(alexandria_ts_config(${input.language}), coalesce(n."text", ''))
                 from jsonb_to_recordset(${JSON.stringify(nodes)}::text::jsonb) as n(
                     "nodeId" text,
                     "parentId" text,

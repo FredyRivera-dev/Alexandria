@@ -9,7 +9,7 @@ import {
     requeueJob,
     requeueStaleJobs,
 } from "../db/write";
-import type { Card } from "@/types/docs";
+import type { Card, SectionNode } from "@/types/docs";
 import type { FailureInfo, Job, RecoveryOptions, WorkerOptions } from "@/types/indexer";
 import { messageOf } from "@/utils/errors";
 import { truncate } from "@/utils/text";
@@ -17,6 +17,7 @@ import {
     generateDocumentCard,
     generateNodeSummaries,
     LlmEnrichmentError,
+    reviewDocumentTree,
     titleFromFilename,
 } from "./ai/gen";
 import { convertDocument, DocumentConversionError, formatConversionError } from "./convert";
@@ -31,7 +32,14 @@ import {
     resolveDocsJobDir,
     resolveQueuedDocument,
 } from "./docsJob";
-import { buildSectionTree, flattenSections } from "./structure";
+import {
+    assessStructure,
+    chunkSectionTree,
+    DEFAULT_MAX_NODE_CHARS,
+    flattenSections,
+    parseSectionTree,
+    parseSectionTreeFromBlocks,
+} from "./structure";
 
 export const DEFAULT_MAX_ATTEMPTS = 3;
 export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
@@ -107,9 +115,41 @@ export async function processDocumentJob(db: SQL, job: Job, options: WorkerOptio
         const queued = await resolveQueuedDocument(job.sourceUri, docsJobDir);
         await clearQueuedDocumentFailure(job.sourceUri, docsJobDir).catch(() => {});
 
-        const { markdown } = await convertWithOcrFallback(queued.sourcePath, queued.meta.originalName, options);
+        const converted = await convertWithOcrFallback(
+            queued.sourcePath,
+            queued.meta.originalName,
+            options,
+        );
         const fallbackTitle = titleFromFilename(queued.meta.originalName) || job.docId;
-        const sections = buildSectionTree(markdown, { fallbackTitle });
+        let markdown = converted.markdown;
+        let sections: SectionNode[];
+        if (converted.blocks && converted.blocks.length > 0) {
+            const built = parseSectionTreeFromBlocks(converted.blocks, { fallbackTitle });
+            sections = built.sections;
+            markdown = built.markdown;
+        } else {
+            sections = parseSectionTree(markdown, { fallbackTitle });
+        }
+
+        const assessment = assessStructure(sections, {
+            origin: converted.origin,
+            ocr: converted.ocr,
+            format: converted.format,
+        });
+        if (assessment.needsReview) {
+            console.log(
+                `[indexer] reviewing heading tree for "${job.docId}" (${assessment.reasons.join(", ")})`,
+            );
+            const review = await reviewDocumentTree(sections, options.llm, { fallbackTitle });
+            if (review.reviewed) {
+                sections = review.sections;
+            } else {
+                console.warn(`[indexer] tree review fallback for "${job.docId}": ${review.reason}`);
+            }
+        }
+
+        const maxNodeChars = options.maxNodeChars ?? DEFAULT_MAX_NODE_CHARS;
+        sections = chunkSectionTree(sections, { maxNodeChars, markdown });
 
         const card: Card = await generateDocumentCard(
             {
@@ -129,6 +169,7 @@ export async function processDocumentJob(db: SQL, job: Job, options: WorkerOptio
             name: card.name,
             summary: card.summary,
             keywords: card.keywords,
+            language: card.language,
             sourceUri: job.sourceUri,
             sourceHash: queued.meta.sha256,
             nodes,

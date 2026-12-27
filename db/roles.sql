@@ -8,8 +8,15 @@
 -- On managed Postgres (Neon, Supabase, RDS, ...) create the role from the provider's
 -- dashboard and run only the GRANT/ALTER ROLE statements below as the owner.
 
-create role alexandria_reader login password 'change-me';
+do $$
+begin
+    if not exists (select 1 from pg_roles where rolname = 'alexandria_reader') then
+        create role alexandria_reader login password 'change-me';
+    end if;
+end
+$$;
 
 grant usage on schema public to alexandria_reader;
 grant select on collections, documents, nodes to alexandria_reader;
+grant execute on function alexandria_ts_config(text) to alexandria_reader;
 alter role alexandria_reader set default_transaction_read_only = on;

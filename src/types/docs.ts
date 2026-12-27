@@ -4,6 +4,9 @@ export const cardSchema = z.object({
     name: z.string().describe("Document title"),
     summary: z.string().describe("Document summary in 2 to 4 lines"),
     keywords: z.array(z.string()).describe("Document keywords and aliases"),
+    language: z
+        .string()
+        .describe("Main language of the document as an ISO 639-1 two-letter code, e.g. es, en, fr"),
 });
 export type Card = z.infer<typeof cardSchema>;
 
@@ -47,50 +50,64 @@ export type CollectionListItem = CollectionInfo & {
     documentCount: number;
 };
 
-/** Node metadata returned by outlines. It never includes the node text. */
+/**
+ * Compact node metadata used in outlines, section children and search results.
+ * Document-level metadata lives only on the document header, never repeated per node.
+ * Absent optional fields are omitted from JSON payloads instead of sent as null.
+ */
 export type OutlineNode = {
     nodeId: string;
-    parentId: string | null;
-    position: number;
-    depth: number;
     title: string;
-    summary: string | null;
-    structure: string | null;
-    startIndex: number | null;
-    endIndex: number | null;
-    tokenCount: number | null;
+    summary?: string;
+    structure?: string;
+    tokenCount?: number;
     hasChildren: boolean;
-    docName: string;
-    docDescription: string;
+};
+
+/** Nested outline node returned by get_document_outline. */
+export type OutlineTreeNode = OutlineNode & {
+    children?: OutlineTreeNode[];
 };
 
 export type DocumentHeader = {
     id: string;
     name: string;
     summary: string;
+    language: string;
 };
 
 export type DocumentOutline = {
     document: DocumentHeader;
-    nodes: OutlineNode[];
+    nodes: OutlineTreeNode[];
+    truncated: boolean;
+    total: number;
 };
 
-/** A full section: the node with its text plus its direct children (without text). */
+/** A full section: the node with its (possibly sliced) text plus direct children metadata. */
 export type Section = OutlineNode & {
-    text: string | null;
+    text?: string;
+    /** Length of the full text before any maxChars slicing. */
+    textLength: number;
+    /** True when text was sliced to fit maxChars. */
+    truncated: boolean;
     children: OutlineNode[];
 };
 
-export type SectionRow = Omit<Section, "hasChildren" | "children">;
-
-/** A full-text search hit inside a document. It never includes the node text. */
+/** A full-text search hit inside a document. Text is represented by a short snippet. */
 export type NodeSearchHit = {
     nodeId: string;
-    parentId: string | null;
-    depth: number;
     title: string;
-    summary: string | null;
-    tokenCount: number | null;
+    summary?: string;
+    structure?: string;
+    tokenCount?: number;
+    snippet: string;
+    path: string[];
+};
+
+/** A full-text search hit across the nodes of a collection. */
+export type CollectionSearchHit = NodeSearchHit & {
+    docId: string;
+    docName: string;
 };
 
 export type NewCollection = {
@@ -138,12 +155,13 @@ export type PublishDocumentInput = {
     name: string;
     summary: string;
     keywords?: string[];
+    language: string;
     sourceUri: string;
     sourceHash: string;
     nodes: PublishNode[];
 };
 
-/** Section tree node produced by the Markdown structure parser. */
+/** Section tree node produced by the document structure pipeline. */
 export type SectionNode = {
     nodeId: string;
     title: string;

@@ -12,22 +12,40 @@ The MCP server is **independent from the indexer HTTP API**:
 - It does not require the indexer to be running; it only reads committed rows from
   `collections`, `documents` and `nodes`.
 
-There are no embeddings: navigation follows the document card → outline → section tree.
+There are no embeddings: navigation follows the document card → outline → section
+tree, with compact full-text search shortcuts.
 
 ```
 list_collections
-  └─ get_collection(collection_id)              → document cards
-       └─ get_document_outline(doc_id[, node_id]) → outline / children
-            └─ read_section(doc_id, node_id)      → node text + direct children
+  └─ get_collection(collection_id)                    → document cards (incl. language)
+       ├─ get_document_outline(doc_id[, node_id],
+       │                       depth?, max_nodes?)    → bounded outline subtree
+       │    └─ read_section(doc_id, node_id,
+       │                    max_chars?)               → text slice + direct children
+       └─ find_in_document(doc_id, query, limit?)     → matching sections in a document
+  find_in_collection(collection_id, query, limit?)    → matching sections in a collection
+  find_documents(collection_id, query, limit?)        → matching document cards
 ```
 
-Shortcuts: `find_documents(collection_id, query)` and `find_in_document(doc_id, query)`.
+Responses are intentionally compact for agent context windows: document metadata
+(`id`, `name`, `summary`, `language`) appears only on the document header, nodes
+omit redundant document metadata and null optional fields, outlines are bounded by
+depth and node count, section text is bounded by characters, and search results
+carry short snippets with ancestor paths instead of full text.
 
 ## Running
 
 ```sh
 bun run db:up                                  # dev Postgres; applies db/schema.sql + db/roles.sql
 bun run src/index.ts mcp up                    # or: bun run start-mcp
+```
+
+Existing databases created before language-aware search need the migration and the
+updated role grant once (as the database owner):
+
+```sh
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/001_language_and_search.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/roles.sql
 ```
 
 Link the CLI once with `bun link` to use `alexandria` directly:
@@ -54,7 +72,8 @@ Other scripts: `bun run dev-mcp` (CLI in watch mode), `bun run dev-server-mcp`
 ## HTTP endpoint
 
 Base URL defaults to `http://127.0.0.1:3002`; the MCP endpoint is `/mcp`
-(Streamable HTTP, stateless per-request server instances).
+(Streamable HTTP, stateless per-request server instances). The server identifies
+itself as `alexandria` version `1.1.0`.
 
 ```sh
 curl -s -X POST http://127.0.0.1:3002/mcp \
@@ -95,19 +114,32 @@ MCP_HOST=0.0.0.0 MCP_ALLOWED_HOSTS=alexandria.example.com \
 
 ## Tools
 
-All tools are read-only (`annotations.readOnlyHint: true`), return structured
+All seven tools are read-only (`annotations.readOnlyHint: true`), return structured
 content validated by a Zod output schema plus its JSON text rendering, and report
 recoverable failures as `isError: true` results whose `content[0].text` explains the
-fix (for example, a missing collection or document id).
+fix (for example, a missing collection, document or node id).
 
 | Tool | Input | Returns |
 | ---- | ----- | ------- |
 | `list_collections` | none | `{ collections: CollectionListItem[] }` |
-| `get_collection` | `collection_id` | `CollectionDetails` (metadata + document cards) |
-| `get_document_outline` | `doc_id`, optional `node_id` | `{ document, nodes: OutlineNode[] }` |
-| `read_section` | `doc_id`, `node_id` | `Section` (own text + direct children metadata) |
+| `get_collection` | `collection_id` | `CollectionDetails` (metadata + document cards with `language`) |
+| `get_document_outline` | `doc_id`, optional `node_id`, optional `depth` (1–5, default 1), optional `max_nodes` (1–500, default 150) | `{ document, nodes, truncated, total }` |
+| `read_section` | `doc_id`, `node_id`, optional `max_chars` (200–50000, default 12000) | `Section` (own text slice + direct children metadata) |
 | `find_documents` | `collection_id`, `query`, optional `limit` (1–50, default 10) | `{ documents: DocumentCard[] }` |
 | `find_in_document` | `doc_id`, `query`, optional `limit` (1–50, default 10) | `{ hits: NodeSearchHit[] }` |
+| `find_in_collection` | `collection_id`, `query`, optional `limit` (1–50, default 10) | `{ hits: CollectionSearchHit[] }` |
+
+Shared compact shapes:
+
+```text
+OutlineNode       { nodeId, title, summary?, structure?, tokenCount?, hasChildren }
+OutlineTreeNode   OutlineNode + { children?: OutlineTreeNode[] }
+DocumentHeader    { id, name, summary, language }
+NodeSearchHit     { nodeId, title, summary?, structure?, tokenCount?, snippet, path }
+CollectionSearchHit NodeSearchHit + { docId, docName }
+```
+
+Optional fields with no value are omitted from JSON instead of being sent as `null`.
 
 ### `list_collections`
 
@@ -130,7 +162,8 @@ first to discover collection ids.
 ### `get_collection`
 
 Returns a collection with its document cards sorted by name. Each card is the
-LLM-generated catalog layer: `id`, `name`, `summary`, `keywords`.
+LLM-generated catalog layer: `id`, `name`, `summary`, `keywords` and the detected
+`language` (ISO 639-1 code, or `und` when unknown).
 
 ```json
 {
@@ -142,7 +175,8 @@ LLM-generated catalog layer: `id`, `name`, `summary`, `keywords`.
       "id": "vendor-agreement",
       "name": "Vendor Agreement",
       "summary": "Master services agreement with Acme Corp.",
-      "keywords": ["acme", "msa", "services"]
+      "keywords": ["acme", "msa", "services"],
+      "language": "en"
     }
   ]
 }
@@ -150,35 +184,75 @@ LLM-generated catalog layer: `id`, `name`, `summary`, `keywords`.
 
 ### `get_document_outline`
 
-Returns the document header (`id`, `name`, `summary`) and outline nodes. Node metadata
-includes `nodeId`, `parentId`, `position`, `depth`, `title`, summary, `structure`,
-`startIndex`, `endIndex`, `tokenCount`, `hasChildren`, `docName` and `docDescription`.
-It never includes node text.
+Returns the compact document header (`id`, `name`, `summary`, `language`) and a
+bounded outline subtree (`nodes`, `truncated`, `total`). Node metadata never includes
+text.
 
 - Without `node_id`, `nodes` are the document's top-level nodes.
 - With `node_id`, `nodes` are the direct children of that node (an empty array is
   valid for a leaf; an unknown `node_id` is a tool error).
+- `depth` controls how many levels are returned (default 1 = only the requested
+  sibling list; maximum 5).
+- `max_nodes` caps the total number of returned nodes across all levels (default
+  150, maximum 500).
+- `total` is the full size of the selected subtree, and `truncated` is `true` when
+  fewer than `total` nodes were returned. Use a returned node id with `node_id` (or
+  a smaller `depth`) to navigate deeper.
+- `hasChildren` tells you whether a node can be expanded; `children` is present only
+  for expanded levels. Node fields are `nodeId`, `title`, `summary?`, `structure?`,
+  `tokenCount?`, `hasChildren` and optional `children`.
+
+Example node:
+
+```json
+{
+  "nodeId": "n8c1f0a3b21",
+  "title": "Article 4",
+  "summary": "Deadlines and business-day computation.",
+  "structure": "h2",
+  "tokenCount": 312,
+  "hasChildren": true
+}
+```
 
 ### `read_section`
 
-Returns one section: all outline metadata plus its own Markdown `text` (or `null`
-for container headings with no body) and its direct `children` (metadata only, no
-text). Use child node ids to continue reading.
+Returns one section: compact metadata, its own Markdown `text` (omitted when the
+section has no body, such as a pure container or a parent whose body was split into
+chunk children) and its direct `children` metadata (no text). Use child node ids to
+continue reading.
 
-### `find_documents`
+- `max_chars` bounds the returned text (default 12000, minimum 200, maximum 50000).
+- `textLength` is the full text length before slicing; `truncated` is `true` when
+  the text was sliced.
+- `hasChildren` mirrors whether `children` is non-empty.
 
-Full-text search over document cards inside one collection (`websearch_to_tsquery`
-with the `simple` configuration). Returns document cards ranked by relevance. Useful
-when you know the collection but not the document.
+### Search tools
 
-### `find_in_document`
+All search tools are **language-aware**: queries and indexed fields use the
+document's detected `language` via Postgres `alexandria_ts_config` (stemming and
+stop words for supported languages; `simple` for `und`/unsupported). Queries use
+Postgres websearch syntax: words, `"quoted phrases"`, `OR`, and `-excluded` terms.
+`limit` is clamped to 1–50.
 
-Full-text search over sections of one document. Returns matching nodes (`nodeId`,
-`parentId`, `depth`, `title`, `summary`, `tokenCount`) without text; call
+- `find_documents` searches document cards (`name`, `summary`, `keywords`) inside
+  one collection and returns ranked document cards (including `language`). The
+  card name is weighted highest, then summary and keywords. Useful when you know
+  the collection but not the document.
+- `find_in_document` searches sections of one document and returns compact hits:
+  `nodeId`, `title`, `summary?`, `structure?`, `tokenCount?`, `snippet` and `path`.
+  Titles are weighted highest, then summaries, then body text.
+- `find_in_collection` searches sections across all documents in one collection and
+  returns the same hit fields plus `docId` and `docName`. It splits the query per
+  distinct language in the collection, so Postgres uses the composite
+  `(collection_id, language, ...)` GIN indexes and never scans nodes from other
+  collections.
+
+Search hits never include full section text. `snippet` is a single short fragment
+from `ts_headline` with matched terms surrounded by `**` (for example
+`"los **plazos** se computan..."`). `path` is the ancestor title list from the
+document root to the hit's parent, useful for showing where a hit lives. Call
 `read_section` with a returned `nodeId` to read the content.
-
-Search queries use Postgres websearch syntax: words, `"quoted phrases"`, `OR`, and
-`-excluded` terms. `limit` is clamped to 1–50.
 
 ## Configuration
 
@@ -201,10 +275,14 @@ first tool call.
 ## Read-only database access
 
 `db/roles.sql` creates `alexandria_reader` with `SELECT` on `collections`,
-`documents` and `nodes` and sets `default_transaction_read_only = on`. The MCP server
-only calls functions in `src/db/read.ts`; it never touches `jobs` or writes to the
-database. Because the indexer publishes a document in a single Postgres transaction,
-MCP readers see completed documents only, never a half-written tree.
+`documents` and `nodes`, `EXECUTE` on `alexandria_ts_config(text)`, and
+`default_transaction_read_only = on`. The migration/schema enables the
+`btree_gin` extension for the composite search indexes; extension functions have
+default `EXECUTE` for `PUBLIC`, so the reader role can use the indexes without
+extra grants. The MCP server only calls functions in
+`src/db/read.ts`; it never touches `jobs` or writes to the database. Because the
+indexer publishes a document in a single Postgres transaction, MCP readers see
+completed documents only, never a half-written tree.
 
 ## Code layout
 
@@ -212,9 +290,10 @@ MCP readers see completed documents only, never a half-written tree.
 | ---- | -------------- |
 | `index.ts` | Guarded Streamable HTTP handler (`createMcpRequestHandler`), `startMcpServer`, standalone entrypoint. Re-exports `createMcpServer`. |
 | `config.ts` | Environment parsing and defaults (`loadMcpConfig`). |
-| `server.ts` | `createMcpServer(db)` and registration of the six read-only tools. |
-| `schemas.ts` | Zod output schemas for tool results. |
+| `server.ts` | `createMcpServer(db)` and registration of the seven read-only tools (`MCP_SERVER_VERSION = "1.1.0"`). |
+| `schemas.ts` | Zod output schemas for the compact tool results. |
 
 Shared types live in `src/types/mcp.ts` (`McpConfig`, `McpRequestHandler`,
 `RunningMcp`); CLI flag types are in `src/types/cli.ts` (`McpUpFlags`). The shared
-`parseInteger` / `parseList` helpers live in `src/utils/env.ts`.
+`parseInteger` / `parseList` helpers live in `src/utils/env.ts`. Document, outline,
+section and search result types live in `src/types/docs.ts`.

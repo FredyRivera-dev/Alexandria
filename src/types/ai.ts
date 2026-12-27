@@ -34,3 +34,25 @@ export type SummaryCandidate = {
     title: string;
     text: string;
 };
+
+/** How the LLM review wants a heading candidate treated in the final tree. */
+export type TreeReviewAction = "heading" | "merge_previous" | "body";
+
+export type TreeReviewDecision = {
+    nodeId: string;
+    action: TreeReviewAction;
+    /** Normalized heading level (1 = highest). Required for action "heading". */
+    level?: number;
+};
+
+export type TreeReviewOptions = {
+    fallbackTitle?: string;
+    maxNodes?: number;
+    maxInputChars?: number;
+};
+
+export type TreeReviewResult = {
+    sections: SectionNode[];
+    reviewed: boolean;
+    reason?: string;
+};

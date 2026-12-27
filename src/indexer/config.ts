@@ -2,6 +2,7 @@ import type { Clients, LlmConfig } from "@/types/ai";
 import type { HostedOcrOptions, IndexerConfig, ParseMode } from "@/types/indexer";
 import { parseBoolean, parseInteger } from "@/utils/env";
 import { resolveDocsJobDir } from "./docsJob";
+import { DEFAULT_MAX_NODE_CHARS } from "./structure";
 
 export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_INDEXER_PORT = 3001;
@@ -68,6 +69,9 @@ export function loadIndexerConfig(env: Record<string, string | undefined> = proc
         }),
         staleJobMinutes: parseInteger(env.INDEXER_STALE_JOB_MINUTES, 10, "INDEXER_STALE_JOB_MINUTES", { min: 0 }),
         pollIntervalMs: parseInteger(env.INDEXER_POLL_MS, 1000, "INDEXER_POLL_MS", { min: 1 }),
+        maxNodeChars: parseInteger(env.INDEXER_MAX_NODE_CHARS, DEFAULT_MAX_NODE_CHARS, "INDEXER_MAX_NODE_CHARS", {
+            min: 200,
+        }),
         llm: loadLlmConfig(env),
         ocr: loadOcrConfig(env),
     };

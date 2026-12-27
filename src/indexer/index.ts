@@ -284,6 +284,7 @@ export async function startIndexer(config: IndexerConfig): Promise<RunningIndexe
             llm: config.llm,
             ocr: config.ocr,
             maxFileBytes: config.maxFileBytes,
+            maxNodeChars: config.maxNodeChars,
             pollIntervalMs: config.pollIntervalMs,
         });
 

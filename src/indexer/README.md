@@ -3,10 +3,12 @@
 The indexer turns uploaded files into navigable documents in Postgres.
 
 It receives a file through HTTP, keeps the original in a local `docsJob` directory,
-converts it to Markdown, builds a section tree from its headings, uses an LLM to
-generate the document card and the per-section summaries that make up the document
-index, and publishes everything in a single transaction. A polling worker processes
-the queue inside the same process.
+converts it to Markdown (and, for structured formats, a format-agnostic block
+stream), builds a section tree from its headings, optionally reviews that tree
+with an LLM, splits oversized bodies into bounded chunks, uses an LLM to generate
+the document card (including the detected language) and the per-section summaries
+that make up the document index, and publishes everything in a single transaction.
+A polling worker processes the queue inside the same process.
 
 ```
 client
@@ -19,9 +21,11 @@ Hono API ──► docsJob/<jobKey>/source.<ext>   (original file + meta.json)
                     ▼
               worker loop (claimJob ... FOR UPDATE SKIP LOCKED)
                     │
-                    ├─ convert    file → Markdown (anydoc; .txt/.md read directly)
-                    ├─ structure  Markdown → section tree
-                    ├─ enrich     card + node summaries (LLM, required)
+                    ├─ convert    file → blocks / Markdown (anydoc; .txt/.md read directly)
+                    ├─ structure  native headings → section tree
+                    ├─ review     optional LLM outline review (signals-gated)
+                    ├─ chunk      enforce INDEXER_MAX_NODE_CHARS with chunk nodes
+                    ├─ enrich     card (incl. language) + node summaries (LLM, required)
                     ├─ publish    documents + nodes in ONE Postgres transaction
                     ├─ complete   job status = done
                     └─ cleanup    delete docsJob/<jobKey>/
@@ -52,7 +56,7 @@ fall back to the existing environment/configuration:
 | Flag | Env fallback | Default | Description |
 | ---- | ------------ | ------- | ----------- |
 | `--database-url <url>` | `DATABASE_URL` | — (required) | Postgres owner connection string. |
-| `--model <id>` | `LLM_MODEL` | — (required) | LLM model for card and node summaries. |
+| `--model <id>` | `LLM_MODEL` | — (required) | LLM model for the document card (including detected language), optional outline review and node summaries. |
 | `--client <name>` | `LLM_CLIENT` | `OpenAICompatible` | One of `OpenAI`, `OpenAICompatible`, `Anthropic`, `Google`, `Meta`. |
 | `--base-url <url>` | `LLM_BASE_URL` | unset | LLM API base URL. Required for `OpenAICompatible`. |
 | `--api-key <key>` | `LLM_API_KEY` | unset | LLM API key. Required for `OpenAICompatible`. |
@@ -61,7 +65,8 @@ fall back to the existing environment/configuration:
 
 `alexandria indexer up` starts the HTTP API and worker in the same process and stops
 cleanly on `Ctrl+C` (`SIGINT`/`SIGTERM`). The remaining settings (OCR, file limits,
-`docsJob` dir, stale job threshold, ...) come from environment variables.
+`INDEXER_MAX_NODE_CHARS`, `docsJob` dir, stale job threshold, ...) come from
+environment variables.
 
 Other scripts: `bun run dev` (CLI in watch mode), `bun run start` (`indexer up`),
 `bun run dev-server-indexer` (runs `src/indexer/index.ts` directly).
@@ -178,7 +183,7 @@ Returns all collections sorted by name, each with its document count:
 ### `GET /collections/:id`
 
 Returns the collection plus its document cards (`id`, `name`, `summary`,
-`keywords`), sorted by name:
+`keywords`, `language`), sorted by name:
 
 ```json
 {
@@ -191,7 +196,8 @@ Returns the collection plus its document cards (`id`, `name`, `summary`,
         "id": "vendor-agreement",
         "name": "Vendor Agreement",
         "summary": "Master services agreement with Acme Corp.",
-        "keywords": ["acme", "msa", "services"]
+        "keywords": ["acme", "msa", "services"],
+        "language": "en"
       }
     ]
   }
@@ -313,10 +319,18 @@ The original file is still in `docsJob` for failed jobs, so once the cause is fi
 ### 1. Convert (`convert.ts`)
 
 - `.txt`, `.md` and `.markdown` are read directly as UTF-8.
-- Everything else goes through [`@firecrawl/anydoc`](https://www.npmjs.com/package/@firecrawl/anydoc):
-  Word (`.doc/.docx/.docm`), PowerPoint (`.ppt/.pps/.pot/.pptx/.pptm/.ppsx/.ppsm`),
-  Excel (`.xls/.xlsx/.xlsm/.xlsb`), OpenDocument (`.odt/.ods/.odp`), RTF (`.rtf`),
-  EPUB (`.epub`), CSV (`.csv`) and PDF (`.pdf`), converted to GitHub-Flavored Markdown.
+- Structured formats go through [`@firecrawl/anydoc`](https://www.npmjs.com/package/@firecrawl/anydoc)'s
+  `toDocument` document model: Word (`.doc/.docx/.docm`), PowerPoint
+  (`.ppt/.pps/.pot/.pptx/.pptm/.ppsx/.ppsm`), Excel (`.xls/.xlsx/.xlsm/.xlsb`),
+  OpenDocument (`.odt/.ods/.odp`), RTF (`.rtf`), EPUB (`.epub`) and CSV (`.csv`).
+  The model is converted into format-agnostic blocks (headings plus content) and
+  serialized deterministically to GitHub-Flavored Markdown (tables, lists, code
+  blocks, quotes, links/images, footnotes, math, ...). Headings come from the
+  document's own structure, so a paragraph that merely looks like `# heading` can
+  never become a section heading.
+- PDFs use `toMarkdown` because the document model does not cover them. Formats
+  whose `toDocument` conversion reports `unsupported` also fall back to `toMarkdown`.
+  Hosted OCR always uses the `toMarkdown` pipeline.
 - Empty output is rejected as `malformed`.
 - The file size is checked again before conversion (`tooLarge`).
 - Scanned or image-only PDFs fail with `needsOcr` (including `pages` and `pageCount`).
@@ -326,22 +340,70 @@ The original file is still in `docsJob` for failed jobs, so once the cause is fi
 
 ### 2. Structure (`structure.ts`)
 
-Markdown is parsed into a section tree:
+Converted blocks (structured formats) or Markdown (PDF, Markdown, text, fallback)
+are parsed into a section tree:
 
-- ATX headings (`#` to `######`) become nodes with `structure` = `h1`..`h6`.
-  Headings inside fenced code blocks are ignored. Inline Markdown in heading text is
-  stripped for the node `title`.
+- ATX headings (`#` to `######`) in Markdown, or native heading blocks from
+  structured documents, become nodes with `structure` = `h1`..`h6`. Markdown
+  headings inside fenced code blocks are ignored. Inline Markdown in heading text
+  is stripped for the node `title`.
 - Each node's `text` is only its own body (up to the next heading of any level);
   child sections live in child nodes. Parent sections with no body of their own have
   `text: null`.
 - Content before the first heading becomes a top-level `preamble` node, if non-empty.
 - A document without headings becomes a single `document` node titled from the
-  filename. If its body exceeds 6000 characters it is split into sibling `chunk`
-  nodes (`<Title> (Part 1)`, `(Part 2)`, ...).
-- Node ids are sequential pre-order ids: `n0001`, `n0002`, ...
+  filename.
 - `startIndex` / `endIndex` are 1-based line numbers in the converted Markdown.
 - `tokenCount` is a rough estimate (`ceil(chars / 4)` over title + text).
 - `\x00` and `\uFFFD` characters are removed before anything reaches Postgres.
+
+#### Optional LLM tree review
+
+`assessStructure` looks for generic, domain-agnostic signals that the generated
+heading outline may not match the real document structure:
+
+- flat heading distribution (at least 4 headings and 70% at one level);
+- heading-only leaves (at least 2 and 12% of headings have no body or children);
+- suspicious titles (empty, very long, sentence/clause-like endings, page numbers,
+  decorative separators, list enumerations, trailing footnote markers);
+- two or more level jumps between consecutive headings;
+- PDF or OCR origin with at least 2 headings.
+
+When any signal fires, `reviewDocumentTree` sends the heading candidates (up to
+200 nodes; title, current level, body preview, `hasBody`, `hasChildren`) to the
+configured LLM and asks for one decision per candidate:
+
+- `heading` — a real heading, with a normalized `level` 1–6;
+- `merge_previous` — a fragment of the previous heading's title (split title);
+- `body` — not a heading; demoted into the previous section's body text.
+
+A reviewed tree is accepted only if it is non-empty (when the original was) and
+still contains every original title and body text. The pass is **best-effort**:
+no candidates, too many headings, an oversized prompt, LLM errors, unusable
+decisions or failed validation leave the original tree untouched (logged as a
+warning) and never fail the job.
+
+#### Node-size limit and chunks
+
+After the optional review, `chunkSectionTree` enforces the node-size invariant:
+every persisted node's `text` is at most `INDEXER_MAX_NODE_CHARS` characters
+(default 12000, minimum 200). Oversized bodies are split at Markdown block
+boundaries (falling back to lines, then sentences/words; tables repeat headers and
+code fences repeat delimiters):
+
+- An oversized body on a heading node becomes ordered `chunk` children titled
+  `<Title> (Part 1)`, `(Part 2)`, ...; the parent's own `text` becomes `null` and
+  its real child sections follow the chunk children.
+- For a document without headings (or a preamble without children), the oversized
+  body becomes sibling `chunk` nodes `<Title> (Part 1)`, ... instead of the single
+  node.
+
+#### Stable node ids and flattening
+
+Node ids are deterministic hashes of the structural path (ancestor titles plus
+sibling occurrence); chunks additionally hash their text. Unchanged sections keep
+their id across reindexing even if unrelated sections are added or removed, and
+chunk citations follow the content.
 
 Nodes are flattened to rows with `nodeId`, `parentId`, `position` (order among
 siblings), `depth`, `title`, `summary`, `text`, `structure`, `startIndex`,
@@ -349,44 +411,71 @@ siblings), `depth`, `title`, `summary`, `text`, `structure`, `startIndex`,
 
 ### 3. Enrich (`ai/gen.ts`)
 
-LLM enrichment is **required**: it produces the catalog card shown in collections
-and the node summaries that make up the document outline/index. The indexer refuses
-to start without a valid `LLM_MODEL` configuration (see `LLM_*` below).
+LLM enrichment is **required** for the catalog card (including the detected
+language) and the node summaries that make up the document outline/index. The
+indexer refuses to start without a valid `LLM_MODEL` configuration (see `LLM_*`
+below). The tree review pass above is the only best-effort LLM call.
 
 - **Card**: `generateText` with structured output validated by `cardSchema` from
   `src/types/docs.ts` — `name` (short title), `summary` (2–4 sentences),
-  `keywords` (5–10 terms, deduplicated, capped at 20). The prompt gets the filename,
-  detected title, up to 40 outline lines and the first 6000 characters of Markdown.
-  A card missing a name, summary or keywords is treated as an error.
-- **Node summaries**: nodes that have their own text are sent in batches (up to 8
-  nodes / ~12k characters per batch, max 4000 characters of text per node, up to 3
-  concurrent batches). The model must return one short summary per `nodeId`; if any
-  node is left without a summary, the enrichment fails.
+  `keywords` (5–10 terms, deduplicated, capped at 20) and `language` (main
+  document language). The prompt gets the filename, detected title, up to 40
+  outline lines (synthetic chunk nodes are skipped) and the first 6000 characters
+  of Markdown. A card missing a name, summary or keywords is treated as an error.
+- **Language**: the model returns an ISO 639-1 code (aliases such as `spa`/`eng`
+  or region tags such as `es-MX` are normalized to two-letter lowercase codes;
+  unknown values become `und`). The normalized language is persisted on the
+  document card and drives full-text search.
+- **Node summaries**: nodes that have their own text, plus parents whose body was
+  split into synthetic chunks (summarized from the concatenated chunk text), are
+  sent in batches (up to 8 nodes / ~12k characters per batch, max 4000 characters
+  of text per node, up to 3 concurrent batches). Synthetic `chunk` nodes are not
+  summarized, except in documents with no real headings where the chunks are the
+  only content. The model must return one short summary per `nodeId`; if any node
+  is left without a summary, the enrichment fails.
 - Prompts ask the model to answer in the document's language and show the exact
-  JSON shape expected (`{name, summary, keywords}` for the card and
-  `{summaries: [{nodeId, summary}]}` for node summaries), so the model still
-  returns the right structure when the provider ignores `response_format`
-  schemas (the default for `OpenAICompatible`). Markdown code fences around the
-  JSON are stripped before validation.
+  JSON shape expected (`{name, summary, keywords, language}` for the card,
+  `{summaries: [{nodeId, summary}]}` for node summaries and
+  `{decisions: [...]}` for tree review), so the model still returns the right
+  structure when the provider ignores `response_format` schemas (the default for
+  `OpenAICompatible`). Markdown code fences or prose around the JSON are stripped
+  by an `extractJsonMiddleware` wrapper before validation.
 - Set `LLM_STRUCTURED_OUTPUTS=true` with `OpenAICompatible` to send the full
   JSON schema in `response_format` (providers such as vLLM enforce it
   server-side and the AI SDK warning disappears).
-- There is no deterministic fallback and failures are never swallowed. Any LLM
-  failure raises an `LlmEnrichmentError` (`llm` code): transient errors (network,
-  timeouts, 408/409/429/5xx) are retried by the worker, while permanent errors
-  (e.g. rejected API key or missing provider config) fail the job immediately. The
-  document is only published after both the card and every node summary succeed.
+- There is no deterministic fallback for the card or summaries and failures are
+  never swallowed. Any such failure raises an `LlmEnrichmentError` (`llm` code):
+  transient errors (network, timeouts, 408/409/429/5xx) are retried by the
+  worker, while permanent errors (e.g. rejected API key or missing provider
+  config) fail the job immediately. The document is only published after the card
+  and every required node summary succeed.
 
 ### 4. Publish (`src/db/write.ts`)
 
 `publishDocument` runs in a single transaction:
 
-1. Upsert the `documents` row (card, keywords, `source_uri`, `source_hash`).
+1. Upsert the `documents` row (card, keywords, `language`, `source_uri`,
+   `source_hash`).
 2. Delete the document's existing `nodes`.
-3. Insert the new node tree.
+3. Insert the new node tree; every node copies its document's `collection_id`
+   and `language`, and `nodes.search_vector` is computed at publish time from
+   that language (title weight A, summary weight B, body text unweighted).
 
-The `documents.search_vector` and `nodes.search_vector` columns are generated by
-Postgres, so full-text search is updated automatically.
+`documents.search_vector` is a generated column over the card using
+`alexandria_ts_config(language)` (name weight A, summary + keywords weight B).
+`alexandria_ts_config` maps supported ISO 639-1 codes (`ar`, `ca`, `da`, `de`,
+`el`, `en`, `es`, `et`, `eu`, `fi`, `fr`, `ga`, `hi`, `hu`, `hy`, `id`, `it`,
+`lt`, `ne`, `nl`, `no`/`nb`/`nn`, `pt`, `ro`, `ru`, `sr`, `sv`, `ta`, `tr`, `yi`)
+to Postgres text-search configurations and falls back to `simple` for `und` or
+unsupported languages. Reindex documents created before this feature to detect
+their language.
+
+Full-text indexes use `btree_gin` so equality filters share a GIN index with the
+text vector: `documents_search_idx` is `(collection_id, language, search_vector)`
+and `nodes_search_idx` is `(collection_id, language, doc_id, search_vector)`.
+Collection search fans out by the distinct languages present in the collection,
+so each query term is a stable per-language expression and Postgres can use the
+composite index instead of scanning all nodes.
 
 ### 5. Complete and clean up (`worker.ts`)
 
@@ -411,7 +500,7 @@ kept with a `failed.json` marker for inspection.
 | `tooLarge` | File exceeds `INDEXER_MAX_FILE_BYTES`. | no |
 | `io` | File could not be read. | yes |
 | `hosted` | Firecrawl Parse call failed (network, timeout, 5xx, ...). API key rejected, out of credits and invalid parse mode are treated as permanent. | transient failures only |
-| `llm` | Card or node summary generation failed or returned incomplete output. Provider config errors and 4xx responses (except 408/409/429) are permanent. | transient failures only |
+| `llm` | Card or node summary generation failed or returned incomplete output (outline review failures never fail the job). Provider config errors and 4xx responses (except 408/409/429) are permanent. | transient failures only |
 | `invalidSourceUri` / `missingSource` / `invalidMeta` | `docsJob` source is malformed or missing. | no |
 | `indexer` | Any other unexpected error. | no |
 
@@ -498,10 +587,11 @@ override the matching variable.
 | `DATABASE_URL` | — (required) | Postgres owner connection (read/write). Used by the indexer. |
 | `INDEXER_PORT` | `3001` | HTTP port. |
 | `INDEXER_MAX_FILE_BYTES` | `52428800` (50 MiB) | Maximum upload/converted file size. The HTTP body limit adds 1 MiB for multipart overhead. |
+| `INDEXER_MAX_NODE_CHARS` | `12000` | Maximum characters of a node's own body before it is split into `chunk` children (minimum 200). Matches the default `max_chars` of `read_section`. |
 | `INDEXER_STALE_JOB_MINUTES` | `10` | Running jobs older than this are requeued on startup. `0` requeues every running job. |
 | `INDEXER_POLL_MS` | `1000` | Idle poll interval of the worker loop. |
 | `DOCS_JOB_DIR` | `~/.local/share/alexandria/docsJob` | Local staging directory. `~` is expanded. |
-| `LLM_MODEL` | — (required) | Model id used for document cards and node summaries. |
+| `LLM_MODEL` | — (required) | Model id used for document cards (including detected language), outline review and node summaries. |
 | `LLM_CLIENT` | `OpenAICompatible` | One of `OpenAI`, `OpenAICompatible`, `Anthropic`, `Google`, `Meta`. |
 | `LLM_BASE_URL` | unset | Base URL. Required for `OpenAICompatible`. |
 | `LLM_API_KEY` | unset | API key. Required for `OpenAICompatible`; optional/pass-through for the SDK clients. |
@@ -522,12 +612,35 @@ The indexer uses the owner connection (`DATABASE_URL`) and touches:
 - `jobs`: queue state (`queued` → `running` → `done` / `failed`), claimed FIFO by
   `(created_at, id)` with `FOR UPDATE SKIP LOCKED`. `doc_id` has no FK because the
   document does not exist yet. Deleting a collection cascades to its jobs.
-- `documents`: upserted in `publishDocument`; `source_uri` points at the
-  `docsJob` file that was processed and `source_hash` is its SHA-256.
-- `nodes`: fully replaced on each publish with the section tree.
+- `documents`: upserted in `publishDocument` with `language` and the card;
+  `source_uri` points at the `docsJob` file that was processed and `source_hash`
+  is its SHA-256. `search_vector` is a generated column using the row's language.
+- `nodes`: fully replaced on each publish with the section tree; each node copies
+  `collection_id` and `language` from its document for scoped search, and
+  `search_vector` is computed in `publishDocument` with the document language.
 - `collections`: created, listed, updated and deleted through the `/collections`
   endpoints; also read by `POST /jobs` to validate `collectionId`. Deleting a
   collection cascades to its documents, nodes and jobs.
+
+Schema and migrations:
+
+- Fresh databases: apply `db/schema.sql` as the owner, then `db/roles.sql` to
+  create the read-only MCP role.
+- Databases created before language-aware search: run the migration once as the
+  owner, then re-apply `db/roles.sql` (or grant execute) so the reader role can
+  call the helper function:
+
+  ```sh
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/001_language_and_search.sql
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/roles.sql
+  ```
+
+  The migration enables `btree_gin`, adds `documents.language` (existing rows
+  default to `und`), rebuilds `documents.search_vector` with
+  `alexandria_ts_config`, adds `nodes.collection_id`/`nodes.language`, converts
+  `nodes.search_vector` to a regular column, backfills node vectors and scope
+  columns from each document, and creates the composite GIN indexes. Existing
+  documents search with `simple` until reindexed.
 
 Concurrency notes:
 
@@ -545,19 +658,20 @@ Concurrency notes:
 | `index.ts` | Hono app and `/collections` + `/jobs` endpoints. Exports `createApp` for tests and `startIndexer` (recovery, worker, server, `stop()`). Also runs standalone via `import.meta.main`. |
 | `config.ts` | Environment parsing and defaults. |
 | `docsJob.ts` | Staging, resolving `source_uri`, `failed.json`, cleanup helpers. |
-| `convert.ts` | File → Markdown via anydoc, error classification, hosted OCR options. |
-| `structure.ts` | Markdown → section tree, flattening to `PublishNode[]`. |
+| `convert.ts` | File → anydoc document model / blocks / Markdown, deterministic block serializer, error classification, hosted OCR options. |
+| `structure.ts` | Native heading / Markdown parsing, structure assessment, LLM review application, size chunking, stable node ids, flattening to `PublishNode[]`. |
 | `ai/providers.ts` | `getProvider` factory for the supported LLM clients and `LlmConfig`. |
-| `ai/gen.ts` | Card generation, node summaries (required LLM enrichment). |
-| `worker.ts` | Job processing, retries, startup recovery, polling loop. Exports `processNextJob`, `processDocumentJob`, `recoverStaleJobs`, `startWorker`. |
+| `ai/model.ts` | `createModel` wrapper (JSON extraction middleware), LLM error classification and `LlmEnrichmentError`. |
+| `ai/gen.ts` | Tree review, language normalization, card generation (including detected language), node summaries. |
+| `worker.ts` | Job processing (convert → parse → review → chunk → enrich → publish), retries, startup recovery, polling loop. Exports `processNextJob`, `processDocumentJob`, `recoverStaleJobs`, `startWorker`. |
 
 Shared types live in `src/types/`:
 
 | File | Contents |
 | ---- | -------- |
-| `docs.ts` | Zod schemas (`cardSchema`, `collectionSchema`, `nodeSchema`) and document/collection/node/section/publish types. |
-| `indexer.ts` | Jobs, indexer config/runtime, conversion, `docsJob`, structure parser and worker types. |
-| `ai.ts` | `Clients`, `LlmConfig`, provider and card/summary enrichment types. |
+| `docs.ts` | Zod schemas (`cardSchema` includes `language`, `collectionSchema`, `nodeSchema`) and compact document/outline/section/search/publish types. |
+| `indexer.ts` | Jobs, indexer config/runtime, conversion blocks/results, `docsJob`, structure assessment/parser/chunking and worker types. |
+| `ai.ts` | `Clients`, `LlmConfig`, provider, card/summary and tree-review types. |
 | `cli.ts` | CLI flag and parse result types. |
 
 Reusable helpers live in `src/utils/`:
