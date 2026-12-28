@@ -4,6 +4,7 @@ import { getCollection, listCollections } from "../db/read";
 import { createCollection, deleteCollection, enqueueJob, getJob, retryJob, updateCollection } from "../db/write";
 import type { CollectionUpdate } from "@/types/docs";
 import type { IndexerAppDeps, IndexerConfig, RunningIndexer } from "@/types/indexer";
+import { API_KEY_CHALLENGE, isAuthorizedApiKey } from "@/utils/auth";
 import { isUniqueViolation, messageOf } from "@/utils/errors";
 import { loadIndexerConfig } from "./config";
 import { removeQueuedDocument, stageDocument } from "./docsJob";
@@ -68,6 +69,16 @@ function validateDescription(
 
 export function createApp(deps: IndexerAppDeps): Hono {
     const app = new Hono();
+
+    app.use("*", async (c, next) => {
+        const auth = deps.auth;
+        const isHealthCheck = c.req.method === "GET" && c.req.path === "/health";
+        if (auth?.enabled && !isHealthCheck && !isAuthorizedApiKey(c.req.raw, auth.apiKey)) {
+            c.header("WWW-Authenticate", API_KEY_CHALLENGE);
+            return c.json({ error: "Unauthorized" }, 401);
+        }
+        await next();
+    });
 
     app.get("/health", (c) => c.json({ ok: true }));
 
@@ -277,6 +288,7 @@ export async function startIndexer(config: IndexerConfig): Promise<RunningIndexe
             db,
             docsJobDir: config.docsJobDir,
             maxFileBytes: config.maxFileBytes,
+            auth: config.auth,
         });
 
         worker = startWorker(db, {
@@ -327,6 +339,7 @@ if (import.meta.main) {
     console.log(`[indexer] listening on http://localhost:${running.server.port}`);
     console.log(`[indexer] llm: ${config.llm.client}/${config.llm.model}`);
     console.log(`[indexer] hosted OCR: ${config.ocr ? `enabled (${config.ocr.parseMode})` : "disabled"}`);
+    console.log(`[indexer] API auth: ${config.auth.enabled ? "enabled" : "disabled"}`);
 
     const shutdown = async () => {
         await running.stop();

@@ -7,30 +7,38 @@
 import { basename } from "node:path";
 
 const API_URL = process.env.INDEXER_URL ?? "http://localhost:3001";
+const API_KEY = process.env.INDEXER_API_KEY;
 
 type Job = { id: number; status: string; error: string | null };
+
+function authHeaders(headers: Record<string, string> = {}): Record<string, string> {
+    return API_KEY ? { ...headers, Authorization: `Bearer ${API_KEY}` } : headers;
+}
 
 export async function createCollection(id: string, name: string, description?: string) {
     const response = await fetch(`${API_URL}/collections`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ id, name, description }),
     });
     return response.json();
 }
 
 export async function listCollections() {
-    const response = await fetch(`${API_URL}/collections`);
+    const response = await fetch(`${API_URL}/collections`, { headers: authHeaders() });
     return response.json();
 }
 
 export async function getCollection(id: string) {
-    const response = await fetch(`${API_URL}/collections/${id}`);
+    const response = await fetch(`${API_URL}/collections/${id}`, { headers: authHeaders() });
     return response.json();
 }
 
 export async function deleteCollection(id: string) {
-    const response = await fetch(`${API_URL}/collections/${id}`, { method: "DELETE" });
+    const response = await fetch(`${API_URL}/collections/${id}`, {
+        method: "DELETE",
+        headers: authHeaders(),
+    });
     return response.status;
 }
 
@@ -41,12 +49,16 @@ export async function uploadDocument(collectionId: string, filePath: string, doc
     if (docId) {
         form.set("docId", docId);
     }
-    const response = await fetch(`${API_URL}/jobs`, { method: "POST", body: form });
+    const response = await fetch(`${API_URL}/jobs`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: form,
+    });
     return (await response.json()) as { job: Job };
 }
 
 export async function getJob(id: number) {
-    const response = await fetch(`${API_URL}/jobs/${id}`);
+    const response = await fetch(`${API_URL}/jobs/${id}`, { headers: authHeaders() });
     return (await response.json()) as { job: Job };
 }
 

@@ -62,6 +62,8 @@ CLI flags override environment variables (and `.env`):
 | `--reader-database-url <url>` | `READER_DATABASE_URL` | — (required) | Postgres read-only connection string. |
 | `--port <port>` | `MCP_PORT` | `3002` | HTTP port. |
 | `--host <host>` | `MCP_HOST` | `127.0.0.1` | Bind address. |
+| `--auth-enabled` | `MCP_AUTH_ENABLED` | `false` | Require `Authorization: Bearer <key>` on every `/mcp` request. |
+| `--auth-key <key>` | `MCP_API_KEY` | unset | Incoming API key accepted when auth is enabled. Required when auth is enabled. |
 | `-h`, `--help` | | | Show the options for the command. |
 
 The server stops cleanly on `Ctrl+C` (`SIGINT`/`SIGTERM`).
@@ -73,7 +75,7 @@ Other scripts: `bun run dev-mcp` (CLI in watch mode), `bun run dev-server-mcp`
 
 Base URL defaults to `http://127.0.0.1:3002`; the MCP endpoint is `/mcp`
 (Streamable HTTP, stateless per-request server instances). The server identifies
-itself as `alexandria` version `1.1.0`.
+itself as `alexandria` version `1.2.0`.
 
 ```sh
 curl -s -X POST http://127.0.0.1:3002/mcp \
@@ -95,11 +97,46 @@ The handler speaks both the 2026-07-28 per-request protocol and the stateless
 2025-era Streamable HTTP fallback, so current and older MCP clients work without
 session state.
 
+### Authentication
+
+API-key authentication is optional and disabled by default. Start the MCP server
+with `--auth-enabled` (or set `MCP_AUTH_ENABLED=true`) and provide a key through
+`--auth-key <key>` or `MCP_API_KEY`. When enabled:
+
+- Every HTTP request to `/mcp` must carry `Authorization: Bearer <key>`,
+  including `initialize`/`tools/list`/`tools/call` POSTs and any GET/DELETE
+  requests. MCP auth is transport-level and applies per HTTP request; there is
+  no separate API-key handshake or session credential.
+- Missing, malformed or incorrect keys return `401 Unauthorized` with an
+  MCP/OAuth-style `WWW-Authenticate: Bearer error="invalid_token", ...`
+  challenge and JSON body `{"error":"invalid_token","error_description":...}`.
+- The server does not advertise OAuth protected-resource metadata or issue
+  tokens. Clients must be configured with the static header and OAuth disabled
+  (for example OpenCode `oauth: false` + `headers`, or AI SDK `headers`).
+- Startup fails immediately if auth is enabled without a non-empty key, or if
+  the key contains whitespace/control characters.
+- Keys are compared in constant time and never logged.
+
+Authenticated curl example:
+
+```sh
+curl -s -X POST http://127.0.0.1:3002/mcp \
+  -H "Authorization: Bearer $MCP_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+Auth is separate from `Host`/`Origin` validation and is transport-level only;
+use TLS or a local/private network when exposing `/mcp` remotely.
+
 ### Host and Origin validation
 
 `createMcpHandler` does not validate `Host` or `Origin`, so the server places
 `hostHeaderValidationResponse` and `originValidationResponse` in front of it.
-This prevents DNS rebinding when bound to localhost.
+This prevents DNS rebinding when bound to localhost. These checks run before the
+API-key gate, so a disallowed `Host` or `Origin` is rejected with `403` even when
+auth is enabled.
 
 By default the allowlists are `localhost`, `127.0.0.1` and `[::1]`. A request without
 an `Origin` header always passes, so non-browser MCP clients are unaffected. When
@@ -266,11 +303,13 @@ through the CLI, flags override the matching variable.
 | `MCP_HOST` | `127.0.0.1` | Bind address. |
 | `MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` | Comma-separated allowed `Host` hostnames (port-agnostic). |
 | `MCP_ALLOWED_ORIGINS` | `localhost,127.0.0.1,[::1]` | Comma-separated allowed `Origin` hostnames (port-agnostic). |
+| `MCP_AUTH_ENABLED` | `false` | Set to `true` to require `Authorization: Bearer <key>` on every `/mcp` request. |
+| `MCP_API_KEY` | unset | Incoming API key accepted when auth is enabled (required in that case). Must not contain whitespace. |
 
 Missing or invalid values (missing `READER_DATABASE_URL`, non-integer or out-of-range
-ports, ...) make the process exit on startup with a clear error. The server also runs
-`select 1` at startup so a bad reader connection fails immediately instead of on the
-first tool call.
+ports, missing `MCP_API_KEY` when auth is enabled, ...) make the process exit on
+startup with a clear error. The server also runs `select 1` at startup so a bad
+reader connection fails immediately instead of on the first tool call.
 
 ## Read-only database access
 
@@ -288,10 +327,13 @@ completed documents only, never a half-written tree.
 
 | File | Responsibility |
 | ---- | -------------- |
-| `index.ts` | Guarded Streamable HTTP handler (`createMcpRequestHandler`), `startMcpServer`, standalone entrypoint. Re-exports `createMcpServer`. |
+| `index.ts` | Guarded Streamable HTTP handler (`createMcpRequestHandler`, Host/Origin validation + optional Bearer API-key gate), `startMcpServer`, standalone entrypoint. Re-exports `createMcpServer`. |
 | `config.ts` | Environment parsing and defaults (`loadMcpConfig`). |
-| `server.ts` | `createMcpServer(db)` and registration of the seven read-only tools (`MCP_SERVER_VERSION = "1.1.0"`). |
+| `server.ts` | `createMcpServer(db)` and registration of the seven read-only tools (`MCP_SERVER_VERSION = "1.2.0"`). |
 | `schemas.ts` | Zod output schemas for the compact tool results. |
+
+Shared auth helpers live in `src/utils/auth.ts` (`loadApiKeyAuth`, `isAuthorizedApiKey`,
+constant-time key comparison) and `src/types/auth.ts` (`ApiKeyAuthConfig`).
 
 Shared types live in `src/types/mcp.ts` (`McpConfig`, `McpRequestHandler`,
 `RunningMcp`); CLI flag types are in `src/types/cli.ts` (`McpUpFlags`). The shared

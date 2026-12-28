@@ -61,6 +61,8 @@ fall back to the existing environment/configuration:
 | `--base-url <url>` | `LLM_BASE_URL` | unset | LLM API base URL. Required for `OpenAICompatible`. |
 | `--api-key <key>` | `LLM_API_KEY` | unset | LLM API key. Required for `OpenAICompatible`. |
 | `--port <port>` | `INDEXER_PORT` | `3001` | HTTP port. |
+| `--auth-enabled` | `INDEXER_AUTH_ENABLED` | `false` | Require `Authorization: Bearer <key>` on API routes except `GET /health`. |
+| `--auth-key <key>` | `INDEXER_API_KEY` | unset | Incoming API key accepted when auth is enabled. Required when auth is enabled. |
 | `-h`, `--help` | | | Show the options for the command. |
 
 `alexandria indexer up` starts the HTTP API and worker in the same process and stops
@@ -82,6 +84,32 @@ job on startup) and cleans up abandoned directories in `docsJob`.
 ## HTTP API
 
 Base URL defaults to `http://localhost:3001`.
+
+### Authentication
+
+API-key authentication is optional and disabled by default. Start the indexer
+with `--auth-enabled` (or set `INDEXER_AUTH_ENABLED=true`) and provide a key
+through `--auth-key <key>` or `INDEXER_API_KEY`. When enabled:
+
+- Every route except `GET /health` requires `Authorization: Bearer <key>`.
+- A missing, malformed or incorrect key returns `401 Unauthorized` with
+  `WWW-Authenticate: Bearer realm="alexandria"` and body `{"error":"Unauthorized"}`.
+- `GET /health` stays public for liveness checks and returns `200 {"ok":true}`.
+- Startup fails immediately if auth is enabled without a non-empty key, or if
+  the key contains whitespace/control characters.
+- Keys are compared in constant time and never logged.
+
+Add the header to API calls when auth is enabled; for example:
+
+```sh
+curl http://localhost:3001/collections \
+  -H "Authorization: Bearer $INDEXER_API_KEY"
+```
+
+The `test/indexer-api.ts` helper automatically sends `Authorization: Bearer
+$INDEXER_API_KEY` when `INDEXER_API_KEY` is set in its environment. Auth is
+transport-level only (HTTP header); use TLS or a local/private network when
+exposing the API remotely.
 
 | Method   | Path                   | Purpose |
 | -------- | ---------------------- | ------- |
@@ -586,6 +614,8 @@ override the matching variable.
 | -------- | ------- | ----------- |
 | `DATABASE_URL` | — (required) | Postgres owner connection (read/write). Used by the indexer. |
 | `INDEXER_PORT` | `3001` | HTTP port. |
+| `INDEXER_AUTH_ENABLED` | `false` | Set to `true` to require `Authorization: Bearer <key>` on all API routes except `GET /health`. |
+| `INDEXER_API_KEY` | unset | Incoming API key accepted when auth is enabled (required in that case). Must not contain whitespace. |
 | `INDEXER_MAX_FILE_BYTES` | `52428800` (50 MiB) | Maximum upload/converted file size. The HTTP body limit adds 1 MiB for multipart overhead. |
 | `INDEXER_MAX_NODE_CHARS` | `12000` | Maximum characters of a node's own body before it is split into `chunk` children (minimum 200). Matches the default `max_chars` of `read_section`. |
 | `INDEXER_STALE_JOB_MINUTES` | `10` | Running jobs older than this are requeued on startup. `0` requeues every running job. |
@@ -602,8 +632,9 @@ override the matching variable.
 | `FIRECRAWL_API_URL` | unset | Optional override for the Firecrawl Parse API base URL. |
 
 Missing or invalid values (missing `LLM_MODEL`, non-integer ports, unknown client,
-`LLM_CLIENT=OpenAICompatible` without base URL/key, bad `INDEXER_OCR_PARSE_MODE`,
-...) make the process exit on startup with a clear error.
+`LLM_CLIENT=OpenAICompatible` without base URL/key, `INDEXER_AUTH_ENABLED=true`
+without `INDEXER_API_KEY`, bad `INDEXER_OCR_PARSE_MODE`, ...) make the process
+exit on startup with a clear error.
 
 ## Database integration
 
@@ -670,6 +701,7 @@ Shared types live in `src/types/`:
 | File | Contents |
 | ---- | -------- |
 | `docs.ts` | Zod schemas (`cardSchema` includes `language`, `collectionSchema`, `nodeSchema`) and compact document/outline/section/search/publish types. |
+| `auth.ts` | `ApiKeyAuthConfig` for optional API-key auth (shared with the MCP server). |
 | `indexer.ts` | Jobs, indexer config/runtime, conversion blocks/results, `docsJob`, structure assessment/parser/chunking and worker types. |
 | `ai.ts` | `Clients`, `LlmConfig`, provider, card/summary and tree-review types. |
 | `cli.ts` | CLI flag and parse result types. |
@@ -681,6 +713,7 @@ Reusable helpers live in `src/utils/`:
 | `errors.ts` | `messageOf` and `isUniqueViolation`. |
 | `text.ts` | `slugify`, `sanitizeForDb`, `truncate`. |
 | `async.ts` | `mapWithConcurrency`. |
+| `auth.ts` | Optional API-key config loading, Bearer token extraction and constant-time key comparison (shared with the MCP server). |
 | `path.ts` | `expandHome`. |
 
 Indexer-only helpers live in `src/indexer/utils/`:

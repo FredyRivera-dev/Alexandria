@@ -1,9 +1,12 @@
+import type { ApiKeyAuthConfig } from "./auth";
+
 export type McpConfig = {
     databaseUrl: string;
     port: number;
     hostname: string;
     allowedHosts: string[];
     allowedOrigins: string[];
+    auth: ApiKeyAuthConfig;
 };
 
 export type McpRequestHandler = {

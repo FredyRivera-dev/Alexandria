@@ -179,7 +179,7 @@ describe.skipIf(!databaseUrl)("MCP server", () => {
             "max_chars",
             "node_id",
         ]);
-        expect(MCP_SERVER_VERSION).toBe("1.1.0");
+        expect(MCP_SERVER_VERSION).toBe("1.2.0");
     });
 
     test("collection cards include language and missing ids return actionable errors", async () => {

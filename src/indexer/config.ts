@@ -1,5 +1,6 @@
 import type { Clients, LlmConfig } from "@/types/ai";
 import type { HostedOcrOptions, IndexerConfig, ParseMode } from "@/types/indexer";
+import { loadApiKeyAuth } from "@/utils/auth";
 import { parseBoolean, parseInteger } from "@/utils/env";
 import { resolveDocsJobDir } from "./docsJob";
 import { DEFAULT_MAX_NODE_CHARS } from "./structure";
@@ -74,5 +75,9 @@ export function loadIndexerConfig(env: Record<string, string | undefined> = proc
         }),
         llm: loadLlmConfig(env),
         ocr: loadOcrConfig(env),
+        auth: loadApiKeyAuth(env, {
+            enabledVar: "INDEXER_AUTH_ENABLED",
+            apiKeyVar: "INDEXER_API_KEY",
+        }),
     };
 }

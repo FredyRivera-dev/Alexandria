@@ -1,23 +1,40 @@
 import {
+    OAuthError,
+    OAuthErrorCode,
+    bearerAuthChallengeResponse,
     createMcpHandler,
     hostHeaderValidationResponse,
     originValidationResponse,
 } from "@modelcontextprotocol/server";
 import type { SQL } from "bun";
 import { createDb } from "../db/client";
+import type { ApiKeyAuthConfig } from "@/types/auth";
 import type { McpConfig, McpRequestHandler, RunningMcp } from "@/types/mcp";
+import { isAuthorizedApiKey } from "@/utils/auth";
 import { messageOf } from "@/utils/errors";
 import { loadMcpConfig } from "./config";
 import { createMcpServer } from "./server";
 
+type McpHandlerConfig = Pick<McpConfig, "allowedHosts" | "allowedOrigins"> & {
+    auth?: ApiKeyAuthConfig;
+};
+
+/** Standard MCP/OAuth-style 401 challenge for a missing or invalid static API key. */
+function unauthorizedResponse(): Response {
+    return bearerAuthChallengeResponse(
+        new OAuthError(OAuthErrorCode.InvalidToken, "Missing or invalid API key"),
+    );
+}
+
 /**
  * Builds the guarded Streamable HTTP handler for the MCP server.
- * Host and Origin validation run before the MCP handler (DNS rebinding protection).
+ * Host and Origin validation run before authentication and the MCP handler (DNS rebinding protection).
  */
-export function createMcpRequestHandler(db: SQL, config: Pick<McpConfig, "allowedHosts" | "allowedOrigins">): McpRequestHandler {
+export function createMcpRequestHandler(db: SQL, config: McpHandlerConfig): McpRequestHandler {
     const handler = createMcpHandler(() => createMcpServer(db), {
         onerror: (error) => console.error(`[mcp] ${messageOf(error)}`),
     });
+    const apiKey = config.auth?.enabled ? config.auth.apiKey : null;
 
     return {
         fetch: async (request: Request) => {
@@ -26,6 +43,9 @@ export function createMcpRequestHandler(db: SQL, config: Pick<McpConfig, "allowe
                 originValidationResponse(request, config.allowedOrigins);
             if (rejected) {
                 return rejected;
+            }
+            if (apiKey !== null && !isAuthorizedApiKey(request, apiKey)) {
+                return unauthorizedResponse();
             }
             return handler.fetch(request);
         },
@@ -86,6 +106,7 @@ if (import.meta.main) {
 
     console.log(`[mcp] listening on http://${config.hostname}:${running.server.port}/mcp`);
     console.log("[mcp] using read-only database connection");
+    console.log(`[mcp] API auth: ${config.auth.enabled ? "enabled" : "disabled"}`);
 
     const shutdown = async () => {
         await running.stop();

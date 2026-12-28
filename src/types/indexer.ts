@@ -1,5 +1,6 @@
 import type { SQL } from "bun";
 import type { LlmConfig } from "./ai";
+import type { ApiKeyAuthConfig } from "./auth";
 
 // Jobs queue
 
@@ -49,12 +50,14 @@ export type IndexerConfig = {
     llm: LlmConfig;
     ocr: HostedOcrOptions | null;
     maxNodeChars: number;
+    auth: ApiKeyAuthConfig;
 };
 
 export type IndexerAppDeps = {
     db: SQL;
     docsJobDir: string;
     maxFileBytes: number;
+    auth?: ApiKeyAuthConfig;
 };
 
 export type RunningIndexer = {

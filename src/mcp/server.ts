@@ -24,7 +24,7 @@ import {
 } from "./schemas";
 
 export const MCP_SERVER_NAME = "alexandria";
-export const MCP_SERVER_VERSION = "1.1.0";
+export const MCP_SERVER_VERSION = "1.2.0";
 
 const READ_ONLY_ANNOTATIONS = {
     readOnlyHint: true,

@@ -6,6 +6,8 @@ export type IndexerUpFlags = {
     baseUrl?: string;
     apiKey?: string;
     port?: string;
+    authEnabled?: boolean;
+    authKey?: string;
 };
 
 export type McpUpFlags = {
@@ -13,6 +15,8 @@ export type McpUpFlags = {
     readerDatabaseUrl?: string;
     port?: string;
     host?: string;
+    authEnabled?: boolean;
+    authKey?: string;
 };
 
 export type ParseResult<T> = { ok: true; value: T } | { ok: false; error: string };

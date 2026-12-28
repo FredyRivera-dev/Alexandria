@@ -1,5 +1,6 @@
 import { localhostAllowedHostnames, localhostAllowedOrigins } from "@modelcontextprotocol/server";
 import type { McpConfig } from "@/types/mcp";
+import { loadApiKeyAuth } from "@/utils/auth";
 import { parseInteger, parseList } from "@/utils/env";
 
 export const DEFAULT_MCP_PORT = 3002;
@@ -17,5 +18,9 @@ export function loadMcpConfig(env: Record<string, string | undefined> = process.
         hostname: env.MCP_HOST?.trim() || DEFAULT_MCP_HOST,
         allowedHosts: parseList(env.MCP_ALLOWED_HOSTS) ?? localhostAllowedHostnames(),
         allowedOrigins: parseList(env.MCP_ALLOWED_ORIGINS) ?? localhostAllowedOrigins(),
+        auth: loadApiKeyAuth(env, {
+            enabledVar: "MCP_AUTH_ENABLED",
+            apiKeyVar: "MCP_API_KEY",
+        }),
     };
 }

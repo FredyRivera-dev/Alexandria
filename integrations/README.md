@@ -10,7 +10,11 @@ All guides assume the MCP server is running locally with its default settings:
   `READER_DATABASE_URL` (read-only role)
 
 The MCP server is independent from the indexer HTTP API: it only reads committed
-rows from Postgres and does not need the indexer process to be running.
+rows from Postgres and does not need the indexer process to be running. Both
+servers support optional Bearer API-key authentication (`--auth-enabled` with
+`--auth-key`, or the corresponding `INDEXER_API_KEY` / `MCP_API_KEY`
+environment variable); the guides show how to pass the header when it is
+enabled.
 
 ## Available guides
 

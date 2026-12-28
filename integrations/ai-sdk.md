@@ -32,6 +32,8 @@ endpoint.
    export LLM_API_KEY=dummy                         # required by the provider client
    export LLM_MODEL=your-tool-calling-model
    export ALEXANDRIA_MCP_URL=http://127.0.0.1:3002/mcp
+   # Optional: set to the server's MCP_API_KEY when the server uses --auth-enabled
+   # export MCP_API_KEY=your-mcp-api-key
    ```
 
 ## Complete example
@@ -49,10 +51,13 @@ const provider = createOpenAICompatible({
   baseURL: process.env.LLM_BASE_URL ?? "http://127.0.0.1:11434/v1",
 });
 
+const mcpApiKey = process.env.MCP_API_KEY;
+
 const mcpClient = await createMCPClient({
   transport: {
     type: "http",
     url: process.env.ALEXANDRIA_MCP_URL ?? "http://127.0.0.1:3002/mcp",
+    ...(mcpApiKey ? { headers: { Authorization: `Bearer ${mcpApiKey}` } } : {}),
   },
 });
 
@@ -86,7 +91,11 @@ try {
 Key points:
 
 - `transport: { type: "http", url }` uses Streamable HTTP, the transport Alexandria
-  serves at `/mcp`. No headers or OAuth are needed for the local endpoint.
+  serves at `/mcp`. No headers or OAuth are needed for the local endpoint unless
+  the server was started with `--auth-enabled`; in that case set `MCP_API_KEY`
+  and the example adds `Authorization: Bearer <key>` on every MCP request
+  (including `initialize`, `tools/list` and `tools/call`). Alexandria uses a
+  static API key, not OAuth, so do not configure an `authProvider`.
 - `stopWhen: stepCountIs(10)` lets the model call several tools in sequence (for
   example `list_collections` → `get_collection` → `find_in_collection` →
   `read_section`, or `get_document_outline` with `depth`/`max_nodes` to browse a
@@ -145,15 +154,18 @@ calling.
 
 The example assumes the app runs on the same machine as the MCP server. If the
 app runs elsewhere (for example deployed to Vercel), expose the MCP server on a
-reachable URL, set `MCP_HOST`/`MCP_ALLOWED_HOSTS`/`MCP_ALLOWED_ORIGINS` on the
-server, and point `ALEXANDRIA_MCP_URL` at it. Do not expose the server publicly
-without authentication or network access controls.
+reachable URL, start it with `--auth-enabled` and a strong `MCP_API_KEY` (or set
+`MCP_AUTH_ENABLED=true` + `MCP_API_KEY`), set
+`MCP_HOST`/`MCP_ALLOWED_HOSTS`/`MCP_ALLOWED_ORIGINS` on the server, and point
+`ALEXANDRIA_MCP_URL` and `MCP_API_KEY` at it. Do not expose the server publicly
+without authentication and network access controls.
 
 ## Troubleshooting
 
 | Symptom | Likely cause and fix |
 | ------- | -------------------- |
 | `ECONNREFUSED` creating the MCP client | MCP server is not running or the URL/port is wrong. Start `bun run start-mcp` and check `ALEXANDRIA_MCP_URL`. |
+| `401` / `Unauthorized` from the MCP endpoint | The server runs with `--auth-enabled` / `MCP_AUTH_ENABLED=true`; set `MCP_API_KEY` in the app's environment to the same key configured on the server (`MCP_API_KEY` or `--auth-key`). |
 | `403` or host/origin rejection | Use `127.0.0.1` or `localhost`; for remote hosts configure the MCP server allowlists. |
 | Model answers without calling tools | The model/provider does not support tool calling, or the system prompt did not make the request clear. |
 | Only one tool call happens | Missing `stopWhen` loop condition. |

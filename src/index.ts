@@ -47,11 +47,15 @@ Options:
   --base-url <url>      LLM API base URL (required for OpenAICompatible; default: LLM_BASE_URL)
   --api-key <key>       LLM API key (default: LLM_API_KEY)
   --port <port>         HTTP port (default: INDEXER_PORT or 3001)
+  --auth-enabled        Require Authorization: Bearer <key> on API routes
+                        except GET /health (default: INDEXER_AUTH_ENABLED or false)
+  --auth-key <key>      Incoming API key for auth (default: INDEXER_API_KEY)
   -h, --help            Show this help
 
 Examples:
   alexandria indexer up --database-url postgres://postgres:postgres@127.0.0.1:5432/alexandria --client OpenAI --model gpt-4o-mini
   alexandria indexer up --model llama3.2 --base-url http://127.0.0.1:11434/v1 --api-key dummy
+  alexandria indexer up --auth-enabled --auth-key "$INDEXER_API_KEY"
 
 The remaining settings (OCR, file limits, node size, docsJob dir, ...) come from
 environment variables. See src/indexer/README.md for the full list.`;
@@ -78,6 +82,9 @@ Options:
   --reader-database-url <url>  Postgres read-only connection string (default: READER_DATABASE_URL)
   --port <port>                HTTP port (default: MCP_PORT or 3002)
   --host <host>                Bind address (default: MCP_HOST or 127.0.0.1)
+  --auth-enabled               Require Authorization: Bearer <key> on /mcp
+                               (default: MCP_AUTH_ENABLED or false)
+  --auth-key <key>             Incoming API key for auth (default: MCP_API_KEY)
   -h, --help                   Show this help
 
 Host and Origin headers are validated against localhost by default. When binding
@@ -86,11 +93,21 @@ to another interface, set MCP_ALLOWED_HOSTS (and MCP_ALLOWED_ORIGINS if needed).
 Examples:
   alexandria mcp up
   alexandria mcp up --reader-database-url postgres://alexandria_reader:change-me@127.0.0.1:5432/alexandria --port 3002
+  alexandria mcp up --auth-enabled --auth-key "$MCP_API_KEY"
 
 See src/mcp/README.md for the tools and full configuration.`;
 
-const INDEXER_VALUE_FLAGS = new Set(["--database-url", "--model", "--client", "--base-url", "--api-key", "--port"]);
-const MCP_VALUE_FLAGS = new Set(["--reader-database-url", "--port", "--host"]);
+const INDEXER_VALUE_FLAGS = new Set([
+    "--database-url",
+    "--model",
+    "--client",
+    "--base-url",
+    "--api-key",
+    "--port",
+    "--auth-key",
+]);
+const MCP_VALUE_FLAGS = new Set(["--reader-database-url", "--port", "--host", "--auth-key"]);
+const AUTH_ENABLED_FLAG = "--auth-enabled";
 
 export function parseIndexerUpArgs(args: string[]): ParseResult<IndexerUpFlags> {
     const flags: IndexerUpFlags = { help: false };
@@ -111,6 +128,14 @@ export function parseIndexerUpArgs(args: string[]): ParseResult<IndexerUpFlags> 
                 name = arg.slice(0, eq);
                 inlineValue = arg.slice(eq + 1);
             }
+        }
+
+        if (name === AUTH_ENABLED_FLAG) {
+            if (inlineValue !== undefined) {
+                return { ok: false, error: `${name} does not take a value` };
+            }
+            flags.authEnabled = true;
+            continue;
         }
 
         if (!INDEXER_VALUE_FLAGS.has(name)) {
@@ -153,6 +178,9 @@ export function parseIndexerUpArgs(args: string[]): ParseResult<IndexerUpFlags> 
             case "--port":
                 flags.port = value;
                 break;
+            case "--auth-key":
+                flags.authKey = value;
+                break;
         }
     }
 
@@ -183,6 +211,12 @@ export function indexerEnvFromFlags(
     if (flags.port !== undefined) {
         env.INDEXER_PORT = flags.port;
     }
+    if (flags.authEnabled) {
+        env.INDEXER_AUTH_ENABLED = "true";
+    }
+    if (flags.authKey !== undefined) {
+        env.INDEXER_API_KEY = flags.authKey;
+    }
     return env;
 }
 
@@ -205,6 +239,14 @@ export function parseMcpUpArgs(args: string[]): ParseResult<McpUpFlags> {
                 name = arg.slice(0, eq);
                 inlineValue = arg.slice(eq + 1);
             }
+        }
+
+        if (name === AUTH_ENABLED_FLAG) {
+            if (inlineValue !== undefined) {
+                return { ok: false, error: `${name} does not take a value` };
+            }
+            flags.authEnabled = true;
+            continue;
         }
 
         if (!MCP_VALUE_FLAGS.has(name)) {
@@ -238,6 +280,9 @@ export function parseMcpUpArgs(args: string[]): ParseResult<McpUpFlags> {
             case "--host":
                 flags.host = value;
                 break;
+            case "--auth-key":
+                flags.authKey = value;
+                break;
         }
     }
 
@@ -258,6 +303,12 @@ export function mcpEnvFromFlags(
     }
     if (flags.host !== undefined) {
         env.MCP_HOST = flags.host;
+    }
+    if (flags.authEnabled) {
+        env.MCP_AUTH_ENABLED = "true";
+    }
+    if (flags.authKey !== undefined) {
+        env.MCP_API_KEY = flags.authKey;
     }
     return env;
 }
@@ -299,6 +350,7 @@ export async function runIndexerUp(args: string[]): Promise<number> {
     log.success(`HTTP API listening on http://localhost:${running.server.port}`);
     log.info(`LLM: ${config.llm.client}/${config.llm.model}`);
     log.info(`Hosted OCR: ${config.ocr ? `enabled (${config.ocr.parseMode})` : "disabled"}`);
+    log.info(`API auth: ${config.auth.enabled ? "enabled" : "disabled"}`);
     log.info(`docsJob: ${config.docsJobDir}`);
     log.info("Press Ctrl+C to stop.");
 
@@ -355,6 +407,7 @@ export async function runMcpUp(args: string[]): Promise<number> {
     log.success(`MCP endpoint listening on http://${config.hostname}:${running.server.port}/mcp`);
     log.info("Read-only Postgres role; independent from the indexer HTTP API.");
     log.info(`Host allowlist: ${config.allowedHosts.join(", ")}`);
+    log.info(`API auth: ${config.auth.enabled ? "enabled" : "disabled"}`);
     log.info("Press Ctrl+C to stop.");
 
     await new Promise<void>((resolve) => {
