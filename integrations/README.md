@@ -20,8 +20,11 @@ enabled.
 
 | Guide | Client |
 | ----- | ------ |
-| [opencode.md](opencode.md) | OpenCode V2 |
+| [anthropic.md](anthropic.md) | Anthropic (Messages / beta MCP) |
 | [ai-sdk.md](ai-sdk.md) | Vercel AI SDK (`@ai-sdk/mcp` + `@ai-sdk/openai-compatible`) |
+| [opencode.md](opencode.md) | OpenCode V2 |
+| [openai.md](openai.md) | OpenAI (Responses API) |
+| [openai-compatible.md](openai-compatible.md) | OpenAI SDK with OpenAI-compatible endpoints (Ollama, vLLM, LM Studio, ...) |
 
 ## Adding a guide
 

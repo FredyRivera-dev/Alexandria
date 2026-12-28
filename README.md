@@ -13,8 +13,11 @@ Alexandria is a document indexing system and MCP server: it ingests files, build
 ├── docker/
 │   └── docker-compose.db.yml
 ├── integrations/
+│   ├── anthropic.md
 │   ├── ai-sdk.md
 │   ├── opencode.md
+│   ├── openai.md
+│   ├── openai-compatible.md
 │   └── README.md
 ├── src/
 │   ├── db/
