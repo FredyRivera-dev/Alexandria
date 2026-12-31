@@ -15,6 +15,8 @@ Alexandria is a document indexing system and MCP server: it ingests files, build
 ├── integrations/
 │   ├── anthropic.md
 │   ├── ai-sdk.md
+│   ├── claude-code.md
+│   ├── codex.md
 │   ├── opencode.md
 │   ├── openai.md
 │   ├── openai-compatible.md
