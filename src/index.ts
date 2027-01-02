@@ -47,6 +47,8 @@ Options:
   --base-url <url>      LLM API base URL (required for OpenAICompatible; default: LLM_BASE_URL)
   --api-key <key>       LLM API key (default: LLM_API_KEY)
   --port <port>         HTTP port (default: INDEXER_PORT or 3001)
+  --concurrency <n>     Concurrent document jobs processed by the worker
+                        (1-8; default: INDEXER_CONCURRENCY or 3)
   --auth-enabled        Require Authorization: Bearer <key> on API routes
                         except GET /health (default: INDEXER_AUTH_ENABLED or false)
   --auth-key <key>      Incoming API key for auth (default: INDEXER_API_KEY)
@@ -104,6 +106,7 @@ const INDEXER_VALUE_FLAGS = new Set([
     "--base-url",
     "--api-key",
     "--port",
+    "--concurrency",
     "--auth-key",
 ]);
 const MCP_VALUE_FLAGS = new Set(["--reader-database-url", "--port", "--host", "--auth-key"]);
@@ -178,6 +181,9 @@ export function parseIndexerUpArgs(args: string[]): ParseResult<IndexerUpFlags> 
             case "--port":
                 flags.port = value;
                 break;
+            case "--concurrency":
+                flags.concurrency = value;
+                break;
             case "--auth-key":
                 flags.authKey = value;
                 break;
@@ -210,6 +216,9 @@ export function indexerEnvFromFlags(
     }
     if (flags.port !== undefined) {
         env.INDEXER_PORT = flags.port;
+    }
+    if (flags.concurrency !== undefined) {
+        env.INDEXER_CONCURRENCY = flags.concurrency;
     }
     if (flags.authEnabled) {
         env.INDEXER_AUTH_ENABLED = "true";
@@ -351,6 +360,7 @@ export async function runIndexerUp(args: string[]): Promise<number> {
     log.info(`LLM: ${config.llm.client}/${config.llm.model}`);
     log.info(`Hosted OCR: ${config.ocr ? `enabled (${config.ocr.parseMode})` : "disabled"}`);
     log.info(`API auth: ${config.auth.enabled ? "enabled" : "disabled"}`);
+    log.info(`Worker concurrency: ${config.concurrency}`);
     log.info(`docsJob: ${config.docsJobDir}`);
     log.info("Press Ctrl+C to stop.");
 

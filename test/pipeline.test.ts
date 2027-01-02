@@ -15,7 +15,7 @@ import { enqueueJob } from "../src/db/write";
 import { stageDocument } from "../src/indexer/docsJob";
 import { processDocumentJob } from "../src/indexer/worker";
 import type { Job } from "../src/types/indexer";
-import { parsePromptJsonArray, startMockLlm } from "./helpers/mock-llm";
+import { parseHeadingOutline, parsePromptJsonArray, startMockLlm } from "./helpers/mock-llm";
 
 const databaseUrl = process.env.DATABASE_URL;
 
@@ -53,16 +53,23 @@ describe.skipIf(!databaseUrl)("indexer worker pipeline", () => {
                     if (item.title === "Procedimiento.") {
                         return { nodeId: item.nodeId, action: "body" };
                     }
-                    if (item.title === "Historial") {
-                        return { nodeId: item.nodeId, action: "heading", level: 3 };
-                    }
-                    return {
-                        nodeId: item.nodeId,
-                        action: "heading",
-                        level: item.title === "Manual de Operaciones" ? 1 : 2,
-                    };
+                    return { nodeId: item.nodeId, action: "heading" };
                 });
                 return JSON.stringify({ decisions });
+            }
+            if (system.includes("assign logical heading levels")) {
+                const items = parseHeadingOutline(user);
+                return JSON.stringify({
+                    levels: items.map((item) => ({
+                        nodeId: item.nodeId,
+                        level:
+                            item.title === "Manual de Operaciones"
+                                ? 1
+                                : item.title === "Historial"
+                                  ? 3
+                                  : 2,
+                    })),
+                });
             }
             if (system.includes("catalog cards")) {
                 cardCalls += 1;

@@ -6,6 +6,7 @@ export type IndexerUpFlags = {
     baseUrl?: string;
     apiKey?: string;
     port?: string;
+    concurrency?: string;
     authEnabled?: boolean;
     authKey?: string;
 };

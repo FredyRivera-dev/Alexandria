@@ -195,23 +195,62 @@ export async function enqueueJob(db: SQL, input: NewJob): Promise<Job> {
     return mapJob(row);
 }
 
-/** Claims the oldest queued job. Safe with concurrent workers (FOR UPDATE SKIP LOCKED). */
+/**
+ * Claims the oldest queued job. Safe with concurrent workers (FOR UPDATE SKIP
+ * LOCKED), and never claims a job whose document already has a running job.
+ */
 export async function claimJob(db: SQL): Promise<Job | null> {
-    const rows = await db<JobRow[]>`
-        update jobs
-        set status = 'running', started_at = now(), attempts = attempts + 1
-        where id = (
-            select id
-            from jobs
-            where status = 'queued'
-            order by created_at, id
-            for update skip locked
-            limit 1
-        )
-        returning *
-    `;
-    const row = rows[0];
-    return row ? mapJob(row) : null;
+    return await db.begin(async (tx) => {
+        while (true) {
+            const candidates = await tx<{ id: number; doc_id: string }[]>`
+                select j.id, j.doc_id
+                from jobs j
+                where j.status = 'queued'
+                  and not exists (
+                      select 1
+                      from jobs r
+                      where r.doc_id = j.doc_id
+                        and r.status = 'running'
+                  )
+                order by j.created_at, j.id
+                limit 1
+                for update of j skip locked
+            `;
+            const candidate = candidates[0];
+            if (!candidate) {
+                return null;
+            }
+
+            // Serialize claims for the same document: another worker may have
+            // started a different job for this doc_id while we picked this one.
+            await tx`
+                select pg_advisory_xact_lock(
+                    hashtext('alexandria.jobs.doc_id'),
+                    hashtext(cast(${candidate.doc_id} as text))
+                )
+            `;
+            const running = await tx<{ exists: boolean }[]>`
+                select exists (
+                    select 1
+                    from jobs
+                    where doc_id = ${candidate.doc_id}
+                      and status = 'running'
+                ) as exists
+            `;
+            if (running[0]?.exists) {
+                continue;
+            }
+
+            const rows = await tx<JobRow[]>`
+                update jobs
+                set status = 'running', started_at = now(), attempts = attempts + 1
+                where id = ${candidate.id}
+                returning *
+            `;
+            const row = rows[0];
+            return row ? mapJob(row) : null;
+        }
+    });
 }
 
 export async function completeJob(db: SQL, jobId: number): Promise<Job | null> {

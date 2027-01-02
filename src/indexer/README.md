@@ -8,7 +8,8 @@ stream), builds a section tree from its headings, optionally reviews that tree
 with an LLM, splits oversized bodies into bounded chunks, uses an LLM to generate
 the document card (including the detected language) and the per-section summaries
 that make up the document index, and publishes everything in a single transaction.
-A polling worker processes the queue inside the same process.
+A pool of polling workers (`INDEXER_CONCURRENCY`, default 3) processes the queue
+inside the same process.
 
 ```
 client
@@ -19,7 +20,7 @@ Hono API ──► docsJob/<jobKey>/source.<ext>   (original file + meta.json)
   └────────► jobs row (status = queued)
                     │
                     ▼
-              worker loop (claimJob ... FOR UPDATE SKIP LOCKED)
+              worker loops (N × claimJob ... FOR UPDATE SKIP LOCKED)
                     │
                     ├─ convert    file → blocks / Markdown (anydoc; .txt/.md read directly)
                     ├─ structure  native headings → section tree
@@ -61,6 +62,7 @@ fall back to the existing environment/configuration:
 | `--base-url <url>` | `LLM_BASE_URL` | unset | LLM API base URL. Required for `OpenAICompatible`. |
 | `--api-key <key>` | `LLM_API_KEY` | unset | LLM API key. Required for `OpenAICompatible`. |
 | `--port <port>` | `INDEXER_PORT` | `3001` | HTTP port. |
+| `--concurrency <n>` | `INDEXER_CONCURRENCY` | `3` | Concurrent document jobs processed by the worker (1–8). |
 | `--auth-enabled` | `INDEXER_AUTH_ENABLED` | `false` | Require `Authorization: Bearer <key>` on API routes except `GET /health`. |
 | `--auth-key <key>` | `INDEXER_API_KEY` | unset | Incoming API key accepted when auth is enabled. Required when auth is enabled. |
 | `-h`, `--help` | | | Show the options for the command. |
@@ -374,7 +376,9 @@ are parsed into a section tree:
 - ATX headings (`#` to `######`) in Markdown, or native heading blocks from
   structured documents, become nodes with `structure` = `h1`..`h6`. Markdown
   headings inside fenced code blocks are ignored. Inline Markdown in heading text
-  is stripped for the node `title`.
+  is stripped for the node `title`. Headings without any letter or digit
+  (decorative separators such as `____` or `----`) are ignored; their following
+  content stays with the current section or preamble.
 - Each node's `text` is only its own body (up to the next heading of any level);
   child sections live in child nodes. Parent sections with no body of their own have
   `text: null`.
@@ -394,22 +398,43 @@ heading outline may not match the real document structure:
 - heading-only leaves (at least 2 and 12% of headings have no body or children);
 - suspicious titles (empty, very long, sentence/clause-like endings, page numbers,
   decorative separators, list enumerations, trailing footnote markers);
+- heading leaves whose body starts at item N > 1 of a numbered list continued
+  from the preceding heading's body (list continuation);
 - two or more level jumps between consecutive headings;
 - PDF or OCR origin with at least 2 headings.
 
-When any signal fires, `reviewDocumentTree` sends the heading candidates (up to
-200 nodes; title, current level, body preview, `hasBody`, `hasChildren`) to the
-configured LLM and asks for one decision per candidate:
+The review is format-agnostic: the same two-phase process runs for PDFs, Markdown,
+text, DOCX and other structured documents whenever any signal fires. PDF and OCR
+origin are just additional signals that gate the review; they do not change the
+algorithm.
 
-- `heading` — a real heading, with a normalized `level` 1–6;
-- `merge_previous` — a fragment of the previous heading's title (split title);
-- `body` — not a heading; demoted into the previous section's body text.
+1. **Local classification (batched, parallel).** `reviewDocumentTree` sends heading
+   candidates (title, current level, body preview, `hasBody`, `hasChildren` and
+   generic list hints such as `bodyStartsListNumber` / `continuesListFrom`) to
+   the configured LLM in batches (default up to 60 nodes or 30 000 input
+   characters per request, with a few batches in flight at once) and asks for one
+   action per candidate:
+   - `heading` — a real heading;
+   - `merge_previous` — a fragment of the previous heading's title (split title);
+   - `body` — not a heading; demoted into the previous section's body text.
+   Incidentally, deterministic high-confidence guards override the model and
+   keep leaf candidates as `body` when their body continues the preceding
+   numbered list (item N follows N-1), or when they are only a short label
+   followed by a list (trailing punctuation or parenthetical number).
+2. **Global leveling.** The filtered outline (only node ids, current levels and
+   titles, without bodies or previews) is sent to the LLM so it can assign levels
+   1–6 while seeing the whole document. If the outline exceeds the input budget
+   it is processed in sequential windows that pass the currently open hierarchy
+   as context, so later windows continue the same branch instead of restarting
+   levels. Generic normalization then clamps levels, removes invalid level jumps,
+   and demotes extra top-level resets when the first heading matches the document
+   title.
 
 A reviewed tree is accepted only if it is non-empty (when the original was) and
 still contains every original title and body text. The pass is **best-effort**:
-no candidates, too many headings, an oversized prompt, LLM errors, unusable
-decisions or failed validation leave the original tree untouched (logged as a
-warning) and never fail the job.
+no candidates, an oversized prompt, LLM errors, unusable decisions or failed
+validation leave the original tree untouched (logged as a warning) and never
+fail the job.
 
 #### Node-size limit and chunks
 
@@ -619,7 +644,8 @@ override the matching variable.
 | `INDEXER_MAX_FILE_BYTES` | `52428800` (50 MiB) | Maximum upload/converted file size. The HTTP body limit adds 1 MiB for multipart overhead. |
 | `INDEXER_MAX_NODE_CHARS` | `12000` | Maximum characters of a node's own body before it is split into `chunk` children (minimum 200). Matches the default `max_chars` of `read_section`. |
 | `INDEXER_STALE_JOB_MINUTES` | `10` | Running jobs older than this are requeued on startup. `0` requeues every running job. |
-| `INDEXER_POLL_MS` | `1000` | Idle poll interval of the worker loop. |
+| `INDEXER_CONCURRENCY` | `3` | Number of worker loops (concurrent document jobs) in this process, 1–8. Each job can issue several LLM requests, so raise it with care for provider rate limits. |
+| `INDEXER_POLL_MS` | `1000` | Idle poll interval of each worker loop. |
 | `DOCS_JOB_DIR` | `~/.local/share/alexandria/docsJob` | Local staging directory. `~` is expanded. |
 | `LLM_MODEL` | — (required) | Model id used for document cards (including detected language), outline review and node summaries. |
 | `LLM_CLIENT` | `OpenAICompatible` | One of `OpenAI`, `OpenAICompatible`, `Anthropic`, `Google`, `Meta`. |
@@ -675,12 +701,29 @@ Schema and migrations:
 
 Concurrency notes:
 
-- Run one worker loop per process (started by `src/indexer/index.ts`). Multiple
-  workers can safely claim different jobs thanks to `SKIP LOCKED`, but the queue
-  does not prevent two jobs from targeting the same `docId` at once — the last
-  publish wins. Upload sequentially per `docId` if that matters.
-- `POST /jobs` and the worker are decoupled: the HTTP handler only stages the file
-  and inserts the job, so uploads return immediately.
+- `startWorker` runs `INDEXER_CONCURRENCY` worker slots in the same process
+  (default `3`, maximum `8`; set with `--concurrency <n>` or
+  `INDEXER_CONCURRENCY`). Each slot processes one job at a time; as soon as it
+  finishes, that slot immediately claims the next FIFO queued job without
+  waiting for the other slots or for the next poll. `claimJob` hands different
+  jobs to each slot via `FOR UPDATE SKIP LOCKED`. `POST /jobs` wakes idle slots
+  immediately after enqueueing.
+- Concurrency overlaps I/O waits (LLM calls, hosted OCR), not CPU: file
+  conversion (`anydoc`) still runs on the single JS thread. Each in-flight job
+  can issue several LLM requests (card, summary batches, outline review), so keep
+  the value modest with rate-limited providers.
+- `claimJob` never claims a job whose `doc_id` already has a `running` job; claims
+  for the same document are serialized with a transaction advisory lock. Two jobs
+  for the same document therefore do not run concurrently (the second waits until
+  the first finishes and is picked up on a later poll).
+- `stop()` stops claiming new jobs and waits for in-flight jobs to finish before
+  the database is closed (`Ctrl+C` drains the worker).
+- Multiple processes can also claim different jobs safely thanks to
+  `SKIP LOCKED`, but recovery still uses `started_at` without a heartbeat: a job
+  legitimately running longer than `INDEXER_STALE_JOB_MINUTES` could be requeued
+  by another process starting up. Prefer one process with `--concurrency`.
+- `POST /jobs` and the workers are decoupled: the HTTP handler only stages the
+  file and inserts the job, so uploads return immediately.
 
 ## Code layout
 
@@ -694,7 +737,7 @@ Concurrency notes:
 | `ai/providers.ts` | `getProvider` factory for the supported LLM clients and `LlmConfig`. |
 | `ai/model.ts` | `createModel` wrapper (JSON extraction middleware), LLM error classification and `LlmEnrichmentError`. |
 | `ai/gen.ts` | Tree review, language normalization, card generation (including detected language), node summaries. |
-| `worker.ts` | Job processing (convert → parse → review → chunk → enrich → publish), retries, startup recovery, polling loop. Exports `processNextJob`, `processDocumentJob`, `recoverStaleJobs`, `startWorker`. |
+| `worker.ts` | Job processing (convert → parse → review → chunk → enrich → publish), retries, startup recovery, polling worker pool (concurrency, graceful drain). Exports `processNextJob`, `processDocumentJob`, `recoverStaleJobs`, `startWorker`. |
 
 Shared types live in `src/types/`:
 

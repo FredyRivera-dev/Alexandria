@@ -38,7 +38,9 @@ function messageText(content: unknown): string {
  * Starts a local OpenAI-compatible chat completions endpoint for tests.
  * The responder returns either the assistant message content or an HTTP error.
  */
-export function startMockLlm(responder: (context: MockLlmContext) => MockLlmReply) {
+export function startMockLlm(
+    responder: (context: MockLlmContext) => MockLlmReply | Promise<MockLlmReply>,
+) {
     const requests: MockChatRequest[] = [];
     const server = Bun.serve({
         hostname: "127.0.0.1",
@@ -48,7 +50,7 @@ export function startMockLlm(responder: (context: MockLlmContext) => MockLlmRepl
             requests.push(body);
             const system = messageText(body.messages?.find((m) => m.role === "system")?.content);
             const user = messageText(body.messages?.find((m) => m.role === "user")?.content);
-            const reply = responder({ system, user, body });
+            const reply = await responder({ system, user, body });
             if (typeof reply !== "string") {
                 return Response.json(
                     reply.body ?? { error: { message: "mock LLM error", type: "invalid_request_error" } },
@@ -93,4 +95,23 @@ export function parsePromptJsonArray<T>(user: string, marker: string): T[] {
         throw new Error(`Marker not found in prompt: ${marker}`);
     }
     return JSON.parse(user.slice(index + marker.length).trim()) as T[];
+}
+
+export function parseHeadingOutline(
+    user: string,
+): Array<{ nodeId: string; currentLevel: number; title: string }> {
+    const marker = "Heading outline (tab-separated: nodeId, currentLevel, title):\n";
+    const index = user.indexOf(marker);
+    if (index === -1) {
+        throw new Error(`Marker not found in prompt: ${marker}`);
+    }
+    return user
+        .slice(index + marker.length)
+        .trim()
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => {
+            const [nodeId = "", currentLevel = "", ...title] = line.split("\t");
+            return { nodeId, currentLevel: Number(currentLevel), title: title.join("\t") };
+        });
 }

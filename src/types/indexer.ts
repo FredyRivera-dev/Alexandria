@@ -50,6 +50,7 @@ export type IndexerConfig = {
     llm: LlmConfig;
     ocr: HostedOcrOptions | null;
     maxNodeChars: number;
+    concurrency: number;
     auth: ApiKeyAuthConfig;
 };
 
@@ -58,6 +59,8 @@ export type IndexerAppDeps = {
     docsJobDir: string;
     maxFileBytes: number;
     auth?: ApiKeyAuthConfig;
+    /** Called after a job is durably enqueued so idle worker slots can wake immediately. */
+    onJobEnqueued?: () => void;
 };
 
 export type RunningIndexer = {
@@ -201,6 +204,7 @@ export type WorkerOptions = {
     maxFileBytes?: number;
     maxNodeChars?: number;
     pollIntervalMs?: number;
+    concurrency?: number;
 };
 
 export type RecoveryOptions = {

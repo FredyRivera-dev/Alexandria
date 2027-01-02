@@ -27,6 +27,41 @@ function cleanTitle(raw: string): string {
         .trim();
 }
 
+/**
+ * Headings must contain at least one letter or digit. Decorative rules
+ * (`____`, `----`, `***`, ...) and empty markup are not section titles.
+ */
+function isSubstantiveHeading(title: string): boolean {
+    return /[\p{L}\p{N}]/u.test(title);
+}
+
+/**
+ * Returns the number of an ordered-list item at the start of a body (for
+ * example `15) ...`, `(3) ...` or `2. ...`), or null when the body does not
+ * start with one. Generic across languages and document types.
+ */
+export function leadingOrderedListNumber(text: string | null | undefined): number | null {
+    if (!text) {
+        return null;
+    }
+    const leading = text.trimStart().replace(/^[*_`~\s]+/, "");
+    const match = /^\(?(\d{1,3})[.)]\s+\S/.exec(leading);
+    if (!match) {
+        return null;
+    }
+    const value = Number(match[1]);
+    return Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/** Whether text contains an ordered-list marker with the given number. */
+export function containsOrderedListMarker(text: string | null | undefined, marker: number): boolean {
+    if (!text || !Number.isInteger(marker) || marker < 1) {
+        return false;
+    }
+    const pattern = new RegExp(`(?:^|[\\s;,(])\\(?${marker}[.)]\\s+\\S`);
+    return pattern.test(text);
+}
+
 function headingLevel(structure: string): number | null {
     const match = /^h([1-6])$/.exec(structure);
     return match ? Number(match[1]) : null;
@@ -370,7 +405,12 @@ export function parseSectionTree(markdown: string, options: BuildSectionTreeOpti
         if (heading && heading[1]) {
             const level = heading[1].length;
             const rawTitle = heading[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim();
-            const title = cleanTitle(rawTitle) || "Untitled";
+            const title = cleanTitle(rawTitle);
+            if (!title || !isSubstantiveHeading(title)) {
+                // Ignore decorative separator lines wrongly emitted as headings;
+                // following content stays attached to the current section/preamble.
+                continue;
+            }
 
             flushBody();
             while (stack.length > 0 && stack[stack.length - 1]!.level >= level) {
@@ -469,8 +509,8 @@ export function parseSectionTreeFromBlocks(
 
     for (const rawBlock of blocks) {
         if (rawBlock.kind === "heading") {
-            const text = cleanTitle(sanitizeForDb(rawBlock.text)) || "Untitled";
-            if (!text.trim()) {
+            const text = cleanTitle(sanitizeForDb(rawBlock.text));
+            if (!text || !isSubstantiveHeading(text)) {
                 continue;
             }
             const level = Math.min(6, Math.max(1, Math.round(rawBlock.level || 1)));
@@ -653,6 +693,25 @@ export function assessStructure(sections: SectionNode[], context: StructureConte
     }
     if (levelJumps >= 2) {
         reasons.push(`level-jumps:${levelJumps}`);
+    }
+
+    let listContinuations = 0;
+    for (let i = 1; i < headings.length; i++) {
+        const node = headings[i]!.node;
+        if (node.children.length > 0) {
+            continue;
+        }
+        const current = leadingOrderedListNumber(node.text);
+        if (
+            current !== null &&
+            current > 1 &&
+            containsOrderedListMarker(headings[i - 1]!.node.text, current - 1)
+        ) {
+            listContinuations += 1;
+        }
+    }
+    if (listContinuations > 0) {
+        reasons.push(`list-continuations:${listContinuations}`);
     }
 
     if ((context.origin === "pdf" || context.ocr) && headings.length >= 2) {

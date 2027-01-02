@@ -74,6 +74,28 @@ describe("section tree parsing", () => {
         expect(sections[0]?.title).toBe("Mi Documento");
         expect(sections[0]?.text).toContain("Solo texto");
     });
+
+    test("decorative separator headings are ignored and keep body with the current section", () => {
+        const md = [
+            "# Doc",
+            "## Primera",
+            "cuerpo uno",
+            "## ____________________________________________________________",
+            "cuerpo dos",
+            "## ----",
+            "## 123",
+            "## Segunda",
+            "cuerpo tres",
+        ].join("\n");
+        const sections = parseSectionTree(md, { fallbackTitle: "Doc" });
+        const doc = sections[0]!;
+        expect(doc.title).toBe("Doc");
+        expect(doc.children.map((node) => node.title)).toEqual(["Primera", "123", "Segunda"]);
+        expect(doc.children[0]?.text).toContain("cuerpo uno");
+        expect(doc.children[0]?.text).toContain("cuerpo dos");
+        expect(doc.children[2]?.text).toBe("cuerpo tres");
+        expect(flattenSections(sections).some((node) => !/[\p{L}\p{N}]/u.test(node.title))).toBe(false);
+    });
 });
 
 describe("node size invariant and chunking", () => {
@@ -216,6 +238,23 @@ describe("structure assessment", () => {
         expect(assessment.reasons.some((r) => r.startsWith("flat-headings:"))).toBe(true);
         expect(assessment.reasons.some((r) => r.startsWith("suspicious-headings:"))).toBe(true);
         expect(assessment.reasons.some((r) => r.startsWith("heading-only-leaves:"))).toBe(true);
+    });
+
+    test("numbered list continuation across heading leaves triggers review", () => {
+        const md = [
+            "# Doc",
+            "## Pasos",
+            "1) Uno",
+            "2) Dos",
+            "## Etiqueta falsa",
+            "3) Tres",
+        ].join("\n\n");
+        const sections = parseSectionTree(md, { fallbackTitle: "Doc" });
+        const assessment = assessStructure(sections, { origin: "document" });
+        expect(assessment.needsReview).toBe(true);
+        expect(assessment.reasons.some((reason) => reason.startsWith("list-continuations:"))).toBe(
+            true,
+        );
     });
 
     test("PDF origin triggers review only when there are headings", () => {

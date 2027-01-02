@@ -230,6 +230,7 @@ export function createApp(deps: IndexerAppDeps): Hono {
                 docId,
                 sourceUri: staged.sourceUri,
             });
+            deps.onJobEnqueued?.();
             return c.json({ job, sourceUri: staged.sourceUri }, 202);
         } catch (error) {
             await removeQueuedDocument(staged.jobKey, deps.docsJobDir).catch(() => {});
@@ -289,6 +290,7 @@ export async function startIndexer(config: IndexerConfig): Promise<RunningIndexe
             docsJobDir: config.docsJobDir,
             maxFileBytes: config.maxFileBytes,
             auth: config.auth,
+            onJobEnqueued: () => worker?.wake(),
         });
 
         worker = startWorker(db, {
@@ -298,6 +300,7 @@ export async function startIndexer(config: IndexerConfig): Promise<RunningIndexe
             maxFileBytes: config.maxFileBytes,
             maxNodeChars: config.maxNodeChars,
             pollIntervalMs: config.pollIntervalMs,
+            concurrency: config.concurrency,
         });
 
         server = Bun.serve({
@@ -324,8 +327,8 @@ export async function startIndexer(config: IndexerConfig): Promise<RunningIndexe
             return;
         }
         stopped = true;
-        runningWorker.stop();
         runningServer.stop(true);
+        await runningWorker.stop();
         await db.close().catch(() => {});
     };
 
@@ -340,6 +343,7 @@ if (import.meta.main) {
     console.log(`[indexer] llm: ${config.llm.client}/${config.llm.model}`);
     console.log(`[indexer] hosted OCR: ${config.ocr ? `enabled (${config.ocr.parseMode})` : "disabled"}`);
     console.log(`[indexer] API auth: ${config.auth.enabled ? "enabled" : "disabled"}`);
+    console.log(`[indexer] worker concurrency: ${config.concurrency}`);
 
     const shutdown = async () => {
         await running.stop();

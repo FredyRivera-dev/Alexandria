@@ -13,7 +13,7 @@ import type {
 import { cardSchema, type Card, type SectionNode } from "@/types/docs";
 import { mapWithConcurrency } from "@/utils/async";
 import { sanitizeForDb, truncate } from "@/utils/text";
-import { applyTreeReview } from "../structure";
+import { applyTreeReview, containsOrderedListMarker, leadingOrderedListNumber } from "../structure";
 import {
     createModel,
     describeLlmError,
@@ -56,22 +56,25 @@ const summariesOutputSchema = z.object({
 const TREE_REVIEW_INSTRUCTIONS = `You review the heading outline of a document for a navigation index.
 The outline comes from automatic conversion and may contain mistakes, regardless of document type or language:
 - false headings: body sentences, articles/clauses that are not section titles, list items, page headers/footers, page numbers, table headers, or footnotes that were wrongly marked as headings;
-- split titles: a heading whose title was broken across consecutive heading nodes;
-- wrong levels: all headings at the same level or levels that do not reflect the logical hierarchy.
+- split titles: a heading whose title was broken across consecutive heading nodes.
 
 For every nodeId in the input return exactly one decision:
-- "heading": it is a real section heading; include "level" 1-6 reflecting its logical hierarchy (1 = document title or top-level chapter, 2 = main section, 3 = subsection, ...).
+- "heading": it is a real section heading.
 - "merge_previous": it is a continuation/fragment of the previous heading's title; it will be merged into that heading.
 - "body": it is not a heading; it will become body text of the previous section.
 
 Guidance:
-- Be conservative: keep genuine headings even if they are short or unusual, and avoid inventing a hierarchy the document does not have.
-- Use the title and its body preview to decide; full sentences, punctuation like "." or ":" at the end, pagination, and repeated boilerplate are strong signs of false headings.
+- Be conservative: keep genuine headings even if they are short or unusual, including genuine section labels that have no body text.
+- Upper-case or bold formatting alone does not make a label a heading.
+- Use the title and its body preview together. Full sentences, trailing punctuation such as "." or ":", pagination, and repeated boilerplate are strong signs of false headings.
+- A candidate whose body starts a numbered/bulleted list item that continues the preceding section's list (item N follows item N-1) is body text, not a section heading. The candidate field "continuesListFrom" marks this pattern.
+- A short label followed by a list, or a title ending in label punctuation / a trailing parenthetical number whose body is list or explanatory text, is usually body text unless it clearly introduces child headings.
+- Only decide whether each candidate is a heading, a merge fragment or body text. Heading levels are assigned later in a separate pass over the whole outline.
 - Preserve the original wording; do not translate or rewrite titles.
 Respond with a single JSON object and nothing else, using exactly this shape:
 {
   "decisions": [
-    { "nodeId": "the exact nodeId from the input", "action": "heading", "level": 2 }
+    { "nodeId": "the exact nodeId from the input", "action": "heading" }
   ]
 }`;
 
@@ -80,7 +83,34 @@ const treeReviewOutputSchema = z.object({
         z.object({
             nodeId: z.string().describe("The exact nodeId from the input"),
             action: z.enum(["heading", "merge_previous", "body"]).describe("How to treat this candidate"),
-            level: z.number().int().min(1).max(6).optional().describe("Heading level 1-6 for action heading"),
+        }),
+    ),
+});
+
+const TREE_LEVELING_INSTRUCTIONS = `You assign logical heading levels to the final heading outline of a document for a navigation index.
+The outline is ordered and already filtered to real headings. Titles come from automatic conversion; do not rewrite or translate them.
+Assign every nodeId a level from 1 to 6 so the complete outline forms a coherent hierarchy:
+- 1 = document title or top-level chapter/root section;
+- 2 = main section;
+- 3 = subsection, and so on.
+
+Guidance:
+- Use the whole outline, not just neighboring lines, so repeated sections stay at consistent depths and related headings share the same parents.
+- Avoid level jumps larger than one and avoid arbitrary resets to level 1 deeper in the document unless the document genuinely starts a new top-level section.
+- When the outline is split into windows, the open hierarchy before the current window is context only; continue from that hierarchy instead of restarting it.
+- Return exactly one level for every nodeId in the current window and no others.
+Respond with a single JSON object and nothing else, using exactly this shape:
+{
+  "levels": [
+    { "nodeId": "the exact nodeId from the input", "level": 2 }
+  ]
+}`;
+
+const treeLevelingOutputSchema = z.object({
+    levels: z.array(
+        z.object({
+            nodeId: z.string().describe("The exact nodeId from the input"),
+            level: z.number().int().min(1).max(6).describe("Logical heading level 1-6"),
         }),
     ),
 });
@@ -166,11 +196,279 @@ function validateReviewedTree(original: SectionNode[], reviewed: SectionNode[]):
     return true;
 }
 
+type ReviewCandidate = { node: SectionNode; level: number };
+
+type ReviewHint = {
+    bodyStartsListNumber: number;
+    continuesListFrom?: number;
+    titleEndsWithLabelPunctuation: boolean;
+    titleHasTrailingNumber: boolean;
+};
+
+const TREE_REVIEW_DEFAULT_MAX_NODES_PER_BATCH = 60;
+const TREE_REVIEW_DEFAULT_MAX_INPUT_CHARS = 30000;
+const TREE_REVIEW_DEFAULT_CONCURRENCY = 3;
+const TREE_REVIEW_MAX_PREVIEW_CHARS = 320;
+const TREE_REVIEW_MIN_PREVIEW_CHARS = 60;
+
+function collectReviewHints(candidates: ReviewCandidate[]): Map<string, ReviewHint> {
+    const hints = new Map<string, ReviewHint>();
+    let previousText: string | null = null;
+    for (const { node } of candidates) {
+        const bodyStartsListNumber = leadingOrderedListNumber(node.text);
+        if (bodyStartsListNumber !== null) {
+            const title = node.title.trim();
+            const hint: ReviewHint = {
+                bodyStartsListNumber,
+                titleEndsWithLabelPunctuation: /[.!?;:,]$/.test(title),
+                titleHasTrailingNumber: /\(\s*\d+\s*\)\s*$/.test(title),
+            };
+            if (
+                bodyStartsListNumber > 1 &&
+                containsOrderedListMarker(previousText, bodyStartsListNumber - 1)
+            ) {
+                hint.continuesListFrom = bodyStartsListNumber - 1;
+            }
+            hints.set(node.nodeId, hint);
+        }
+        previousText = node.text;
+    }
+    return hints;
+}
+
+function shouldForceBody(node: SectionNode, hint: ReviewHint | undefined): boolean {
+    if (!hint || node.children.length > 0) {
+        return false;
+    }
+    return (
+        hint.continuesListFrom !== undefined ||
+        hint.titleEndsWithLabelPunctuation ||
+        hint.titleHasTrailingNumber
+    );
+}
+
+function reviewCandidateItem(candidate: ReviewCandidate, previewChars: number, hint?: ReviewHint) {
+    const { node, level } = candidate;
+    const body = sanitizeForDb(node.text ?? "").replace(/\s+/g, " ").trim();
+    return {
+        nodeId: node.nodeId,
+        currentLevel: level,
+        title: truncate(sanitizeLine(node.title), 200),
+        hasBody: body.length > 0,
+        hasChildren: node.children.length > 0,
+        bodyPreview: body ? truncate(body, previewChars) : "",
+        ...(hint ? { bodyStartsListNumber: hint.bodyStartsListNumber } : {}),
+        ...(hint?.continuesListFrom !== undefined
+            ? { continuesListFrom: hint.continuesListFrom }
+            : {}),
+    };
+}
+
+function buildReviewPrompt(
+    batch: ReviewCandidate[],
+    previous: ReviewCandidate | null,
+    fallbackTitle: string,
+    previewChars: number,
+    hints: Map<string, ReviewHint>,
+): string {
+    const items = batch.map((candidate) =>
+        reviewCandidateItem(candidate, previewChars, hints.get(candidate.node.nodeId)),
+    );
+    const parts = [
+        `Document title: ${sanitizeLine(fallbackTitle) || "(unknown)"}`,
+        "Review these heading candidates and return one decision per nodeId.",
+    ];
+    if (previous) {
+        parts.push(
+            `Preceding heading (context only, do not return a decision for it):\n` +
+                JSON.stringify(reviewCandidateItem(previous, 160)),
+        );
+    }
+    parts.push(`Heading candidates (JSON):\n${JSON.stringify(items)}`);
+    return parts.join("\n\n");
+}
+
+function splitReviewBatches(
+    candidates: ReviewCandidate[],
+    maxNodesPerBatch: number,
+    maxInputChars: number,
+): ReviewCandidate[][] {
+    const batches: ReviewCandidate[][] = [];
+    let current: ReviewCandidate[] = [];
+    let currentChars = 0;
+    // Reserve room for the document title, previous-heading context and labels.
+    const budget = Math.max(2000, Math.floor((maxInputChars - 4000) * 0.9));
+    const itemChars = (candidate: ReviewCandidate) =>
+        Math.min(sanitizeLine(candidate.node.title).length, 200) + TREE_REVIEW_MAX_PREVIEW_CHARS + 300;
+
+    for (const candidate of candidates) {
+        const size = itemChars(candidate);
+        if (current.length > 0 && (current.length >= maxNodesPerBatch || currentChars + size > budget)) {
+            batches.push(current);
+            current = [];
+            currentChars = 0;
+        }
+        current.push(candidate);
+        currentChars += size;
+    }
+    if (current.length > 0) {
+        batches.push(current);
+    }
+    return batches;
+}
+
+function collectHeadingCandidates(sections: SectionNode[]): ReviewCandidate[] {
+    const result: ReviewCandidate[] = [];
+    const visit = (nodes: SectionNode[]) => {
+        for (const node of nodes) {
+            const level = headingLevelOf(node.structure);
+            if (level !== null) {
+                result.push({ node, level });
+                visit(node.children);
+            } else if (node.structure === "preamble" || node.structure === "document" || node.structure === "chunk") {
+                // Preserved as-is by applyTreeReview; their children are not re-leveled.
+            } else {
+                result.push({ node, level: 1 });
+                visit(node.children);
+            }
+        }
+    };
+    visit(sections);
+    return result;
+}
+
+function levelingLine(candidate: ReviewCandidate): string {
+    const title = truncate(sanitizeLine(candidate.node.title), 200);
+    return `${candidate.node.nodeId}\t${candidate.level}\t${title}`;
+}
+
+function buildLevelingPrompt(
+    window: ReviewCandidate[],
+    stack: Array<{ level: number; title: string }>,
+    fallbackTitle: string,
+): string {
+    const parts = [
+        `Document title: ${sanitizeLine(fallbackTitle) || "(unknown)"}`,
+        "Assign logical heading levels (1-6) for every nodeId in this outline window.",
+    ];
+    if (stack.length > 0) {
+        parts.push(
+            `Open hierarchy before this window (context only, do not return levels for it):\n` +
+                stack.map((entry) => `h${entry.level} ${entry.title}`).join("\n"),
+        );
+    }
+    const lines = window.map((candidate) => levelingLine(candidate));
+    parts.push(`Heading outline (tab-separated: nodeId, currentLevel, title):\n${lines.join("\n")}`);
+    return parts.join("\n\n");
+}
+
+function splitLevelingWindows(
+    candidates: ReviewCandidate[],
+    maxInputChars: number,
+): ReviewCandidate[][] {
+    const windows: ReviewCandidate[][] = [];
+    let current: ReviewCandidate[] = [];
+    let currentChars = 0;
+    // Reserve room for the document title, instructions, open-hierarchy context and labels.
+    const budget = Math.max(500, Math.floor((maxInputChars - 2500) * 0.95));
+
+    for (const candidate of candidates) {
+        const size = levelingLine(candidate).length + 1;
+        if (current.length > 0 && currentChars + size > budget) {
+            windows.push(current);
+            current = [];
+            currentChars = 0;
+        }
+        current.push(candidate);
+        currentChars += size;
+    }
+    if (current.length > 0) {
+        windows.push(current);
+    }
+    return windows;
+}
+
+function normalizeTitleForMatch(value: string): string {
+    return value
+        .normalize("NFD")
+        .replace(/\p{Diacritic}/gu, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim();
+}
+
+function titlesMatchDocument(headingTitle: string, fallbackTitle: string): boolean {
+    const heading = normalizeTitleForMatch(headingTitle);
+    const fallback = normalizeTitleForMatch(fallbackTitle);
+    if (!heading || !fallback) {
+        return false;
+    }
+    if (heading === fallback || heading.includes(fallback) || fallback.includes(heading)) {
+        return true;
+    }
+    const headingTokens = [...new Set(heading.split(" ").filter((token) => token.length > 2))];
+    const fallbackTokens = new Set(fallback.split(" ").filter((token) => token.length > 2));
+    if (headingTokens.length < 2 || fallbackTokens.size === 0) {
+        return false;
+    }
+    return headingTokens.every((token) => fallbackTokens.has(token));
+}
+
+function normalizeHeadingLevels(
+    candidates: ReviewCandidate[],
+    assigned: Map<string, number>,
+    fallbackTitle: string,
+): number[] {
+    const raw = candidates.map(({ node, level }) => {
+        const value = assigned.get(node.nodeId) ?? level;
+        return Math.min(6, Math.max(1, Math.round(value)));
+    });
+    if (raw.length === 0) {
+        return [];
+    }
+
+    // Keep the outline rooted at level 1 if the model left the whole outline indented.
+    const minLevel = Math.min(...raw);
+    let levels = raw.map((level) => Math.max(1, level - (minLevel - 1)));
+
+    const enforceNoJumps = (input: number[]): number[] => {
+        const output = [...input];
+        for (let index = 1; index < output.length; index++) {
+            output[index] = Math.min(output[index]!, output[index - 1]! + 1);
+        }
+        return output;
+    };
+    levels = enforceNoJumps(levels);
+
+    // If the document title is the first heading, later top-level resets are
+    // almost always an artifact of reviewing parts of the outline separately.
+    if (candidates.length > 1 && titlesMatchDocument(candidates[0]!.node.title, fallbackTitle)) {
+        let sawExtraRoot = false;
+        const adjusted = levels.map((level, index) => {
+            if (index === 0) {
+                return 1;
+            }
+            if (level === 1) {
+                sawExtraRoot = true;
+            }
+            return sawExtraRoot ? Math.min(6, level + 1) : level;
+        });
+        levels = enforceNoJumps(adjusted);
+    }
+    return levels;
+}
+
 /**
- * Optional LLM review of the generated heading outline. It corrects wrong
- * levels, merges split titles and demotes false headings. This pass is
- * best-effort: on any LLM failure, invalid output or validation failure the
- * original tree is returned unchanged with `reviewed: false` and a reason.
+ * Optional LLM review of the generated heading outline. It runs in two generic
+ * phases:
+ * 1. classify candidates locally in batches (heading / merge_previous / body);
+ * 2. assign levels to the filtered outline in a global pass, using sequential
+ *    windows that carry the open hierarchy when the outline is too large.
+ *
+ * The resulting levels are normalized deterministically before rebuilding the
+ * tree. This pass is best-effort: on any LLM failure, invalid output or
+ * validation failure the original tree is returned unchanged with
+ * `reviewed: false` and a reason.
  */
 export async function reviewDocumentTree(
     sections: SectionNode[],
@@ -181,86 +479,185 @@ export async function reviewDocumentTree(
     if (candidates.length === 0) {
         return { sections, reviewed: false, reason: "no heading candidates" };
     }
-    const maxNodes = options.maxNodes ?? 200;
-    if (candidates.length > maxNodes) {
-        return {
-            sections,
-            reviewed: false,
-            reason: `too many headings (${candidates.length} > ${maxNodes})`,
-        };
-    }
-    const maxInputChars = options.maxInputChars ?? 30000;
+    const maxNodesPerBatch = Math.max(
+        1,
+        options.maxNodesPerBatch ?? TREE_REVIEW_DEFAULT_MAX_NODES_PER_BATCH,
+    );
+    const maxInputChars = Math.max(2000, options.maxInputChars ?? TREE_REVIEW_DEFAULT_MAX_INPUT_CHARS);
+    const batches = splitReviewBatches(candidates, maxNodesPerBatch, maxInputChars);
+    const hints = collectReviewHints(candidates);
+    const fallbackTitle = options.fallbackTitle ?? "";
+    const model = createModel(config);
 
-    const buildPrompt = (previewChars: number): string => {
-        const items = candidates.map(({ node, level }) => {
-            const body = sanitizeForDb(node.text ?? "").replace(/\s+/g, " ").trim();
+    // Phase 1: classify candidates in independent local batches (actions only).
+    type BatchOutcome =
+        | { kind: "ok"; decisions: z.infer<typeof treeReviewOutputSchema>["decisions"] }
+        | { kind: "tooLarge"; length: number }
+        | { kind: "error"; message: string };
+
+    const outcomes: Array<BatchOutcome | undefined> = new Array(batches.length);
+    const jobs = batches.map((batch, index) => ({
+        batch,
+        index,
+        previous: index > 0 ? (batches[index - 1]!.at(-1) ?? null) : null,
+    }));
+    const limit = Math.max(
+        1,
+        Math.min(options.concurrency ?? TREE_REVIEW_DEFAULT_CONCURRENCY, jobs.length),
+    );
+
+    await mapWithConcurrency(jobs, limit, async ({ batch, index, previous }) => {
+        let previewChars = TREE_REVIEW_MAX_PREVIEW_CHARS;
+        let prompt = buildReviewPrompt(batch, previous, fallbackTitle, previewChars, hints);
+        while (prompt.length > maxInputChars && previewChars > TREE_REVIEW_MIN_PREVIEW_CHARS) {
+            previewChars = Math.max(
+                TREE_REVIEW_MIN_PREVIEW_CHARS,
+                Math.floor(previewChars / 2),
+            );
+            prompt = buildReviewPrompt(batch, previous, fallbackTitle, previewChars, hints);
+        }
+        if (prompt.length > maxInputChars) {
+            outcomes[index] = { kind: "tooLarge", length: prompt.length };
+            return;
+        }
+        try {
+            const { output } = await generateText({
+                model,
+                instructions: TREE_REVIEW_INSTRUCTIONS,
+                output: Output.object({ schema: treeReviewOutputSchema }),
+                prompt,
+            });
+            outcomes[index] = { kind: "ok", decisions: output?.decisions ?? [] };
+        } catch (error) {
+            outcomes[index] = { kind: "error", message: describeLlmError(error) };
+        }
+    });
+
+    const rawDecisions: z.infer<typeof treeReviewOutputSchema>["decisions"] = [];
+    for (const outcome of outcomes) {
+        if (!outcome) {
+            return { sections, reviewed: false, reason: "LLM review failed: missing batch result" };
+        }
+        if (outcome.kind === "tooLarge") {
             return {
-                nodeId: node.nodeId,
-                currentLevel: level,
-                title: truncate(sanitizeLine(node.title), 200),
-                hasBody: body.length > 0,
-                hasChildren: node.children.length > 0,
-                bodyPreview: body ? truncate(body, previewChars) : "",
+                sections,
+                reviewed: false,
+                reason: `review input too large (${outcome.length} chars)`,
             };
-        });
-        return [
-            `Document title: ${sanitizeLine(options.fallbackTitle ?? "") || "(unknown)"}`,
-            "Review these heading candidates and return one decision per nodeId.",
-            `Heading candidates (JSON):\n${JSON.stringify(items)}`,
-        ].join("\n\n");
-    };
-
-    let previewChars = 320;
-    let prompt = buildPrompt(previewChars);
-    while (prompt.length > maxInputChars && previewChars > 60) {
-        previewChars = Math.floor(previewChars / 2);
-        prompt = buildPrompt(previewChars);
-    }
-    if (prompt.length > maxInputChars) {
-        return { sections, reviewed: false, reason: `review input too large (${prompt.length} chars)` };
+        }
+        if (outcome.kind === "error") {
+            return { sections, reviewed: false, reason: `LLM review failed: ${outcome.message}` };
+        }
+        rawDecisions.push(...outcome.decisions);
     }
 
-    let output: z.infer<typeof treeReviewOutputSchema> | undefined;
-    try {
-        const model = createModel(config);
-        ({ output } = await generateText({
-            model,
-            instructions: TREE_REVIEW_INSTRUCTIONS,
-            output: Output.object({ schema: treeReviewOutputSchema }),
-            prompt,
-        }));
-    } catch (error) {
-        return { sections, reviewed: false, reason: `LLM review failed: ${describeLlmError(error)}` };
-    }
-
-    const known = new Map(candidates.map(({ node, level }) => [node.nodeId, level]));
-    const decisions: TreeReviewDecision[] = [];
-    const seen = new Set<string>();
-    for (const item of output?.decisions ?? []) {
-        if (!known.has(item.nodeId) || seen.has(item.nodeId)) {
+    const known = new Set(candidates.map(({ node }) => node.nodeId));
+    const decisionsByNode = new Map<string, TreeReviewDecision>();
+    for (const item of rawDecisions) {
+        if (!known.has(item.nodeId) || decisionsByNode.has(item.nodeId)) {
             continue;
         }
-        if (item.action === "heading") {
+        if (item.action === "heading" || item.action === "merge_previous" || item.action === "body") {
+            decisionsByNode.set(item.nodeId, { nodeId: item.nodeId, action: item.action });
+        }
+    }
+
+    // Deterministic high-confidence override: labels whose body starts a
+    // numbered list that continues the previous section, or whose own title
+    // looks like a list label/punctuation label, stay as body content even if
+    // the model called them headings.
+    for (const candidate of candidates) {
+        if (shouldForceBody(candidate.node, hints.get(candidate.node.nodeId))) {
+            decisionsByNode.set(candidate.node.nodeId, {
+                nodeId: candidate.node.nodeId,
+                action: "body",
+            });
+        }
+    }
+    const decisions = [...decisionsByNode.values()];
+    if (decisions.length === 0) {
+        return { sections, reviewed: false, reason: "LLM returned no usable decisions" };
+    }
+
+    const classified = applyTreeReview(sections, decisions);
+    if (!validateReviewedTree(sections, classified)) {
+        return { sections, reviewed: false, reason: "reviewed tree failed validation" };
+    }
+
+    const headings = collectHeadingCandidates(classified);
+    if (headings.length === 0) {
+        return { sections: classified, reviewed: true };
+    }
+
+    // Phase 2: assign levels to the filtered outline globally. Windows are
+    // sequential and pass the currently open hierarchy so a split outline
+    // continues the same branch instead of restarting levels.
+    const windows = splitLevelingWindows(headings, maxInputChars);
+    const assigned = new Map<string, number>();
+    const stack: Array<{ level: number; title: string }> = [];
+
+    for (const window of windows) {
+        const prompt = buildLevelingPrompt(window, stack, fallbackTitle);
+        if (prompt.length > maxInputChars) {
+            return {
+                sections,
+                reviewed: false,
+                reason: `review input too large (${prompt.length} chars)`,
+            };
+        }
+        let output: z.infer<typeof treeLevelingOutputSchema> | null | undefined;
+        try {
+            const response = await generateText({
+                model,
+                instructions: TREE_LEVELING_INSTRUCTIONS,
+                output: Output.object({ schema: treeLevelingOutputSchema }),
+                prompt,
+            });
+            output = response.output;
+        } catch (error) {
+            return { sections, reviewed: false, reason: `LLM review failed: ${describeLlmError(error)}` };
+        }
+
+        const windowIds = new Set(window.map(({ node }) => node.nodeId));
+        const windowLevels = new Map<string, number>();
+        for (const item of output?.levels ?? []) {
             if (
-                typeof item.level !== "number" ||
+                !windowIds.has(item.nodeId) ||
+                windowLevels.has(item.nodeId) ||
                 !Number.isInteger(item.level) ||
                 item.level < 1 ||
                 item.level > 6
             ) {
                 continue;
             }
-            decisions.push({ nodeId: item.nodeId, action: "heading", level: item.level });
-            seen.add(item.nodeId);
-        } else if (item.action === "merge_previous" || item.action === "body") {
-            decisions.push({ nodeId: item.nodeId, action: item.action });
-            seen.add(item.nodeId);
+            windowLevels.set(item.nodeId, item.level);
+        }
+        if (windowLevels.size === 0) {
+            return { sections, reviewed: false, reason: "LLM returned no usable heading levels" };
+        }
+
+        for (const candidate of window) {
+            const level =
+                windowLevels.get(candidate.node.nodeId) ??
+                Math.min(6, Math.max(1, candidate.level));
+            assigned.set(candidate.node.nodeId, level);
+            while (stack.length > 0 && stack[stack.length - 1]!.level >= level) {
+                stack.pop();
+            }
+            stack.push({
+                level,
+                title: truncate(sanitizeLine(candidate.node.title), 200),
+            });
         }
     }
-    if (decisions.length === 0) {
-        return { sections, reviewed: false, reason: "LLM returned no usable decisions" };
-    }
 
-    const reviewed = applyTreeReview(sections, decisions);
+    const levels = normalizeHeadingLevels(headings, assigned, fallbackTitle);
+    const levelDecisions: TreeReviewDecision[] = headings.map(({ node }, index) => ({
+        nodeId: node.nodeId,
+        action: "heading",
+        level: levels[index]!,
+    }));
+    const reviewed = applyTreeReview(classified, levelDecisions);
     if (!validateReviewedTree(sections, reviewed)) {
         return { sections, reviewed: false, reason: "reviewed tree failed validation" };
     }

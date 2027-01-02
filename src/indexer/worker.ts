@@ -20,6 +20,7 @@ import {
     reviewDocumentTree,
     titleFromFilename,
 } from "./ai/gen";
+import { DEFAULT_WORKER_CONCURRENCY, MAX_WORKER_CONCURRENCY } from "./config";
 import { convertDocument, DocumentConversionError, formatConversionError } from "./convert";
 import {
     cleanupOrphanedQueuedDocuments,
@@ -252,13 +253,52 @@ export async function recoverStaleJobs(db: SQL, options: RecoveryOptions = {}): 
     return requeued;
 }
 
-/** Starts the polling worker loop. Only one loop should run per process. */
-export function startWorker(db: SQL, options: WorkerOptions): { stop: () => void } {
+/**
+ * Starts a dynamic pool of worker slots in the current process. Each slot claims
+ * and processes one queued job at a time; as soon as it finishes (success or
+ * failure), that slot immediately claims the next FIFO queued job without waiting
+ * for the other slots. `claimJob` hands different jobs to concurrent slots
+ * (FOR UPDATE SKIP LOCKED). `wake()` wakes idle slots after an enqueue, and
+ * `stop()` stops claiming new jobs and resolves once the in-flight jobs finish.
+ */
+export function startWorker(
+    db: SQL,
+    options: WorkerOptions,
+): { stop: () => Promise<void>; wake: () => void } {
     const pollIntervalMs = options.pollIntervalMs ?? 1000;
+    const requested = options.concurrency ?? DEFAULT_WORKER_CONCURRENCY;
+    const normalized = Number.isFinite(requested) ? Math.trunc(requested) : DEFAULT_WORKER_CONCURRENCY;
+    const concurrency = Math.max(1, Math.min(MAX_WORKER_CONCURRENCY, normalized));
+    const waiters = new Set<() => void>();
     let stopped = false;
+    let stopPromise: Promise<void> | null = null;
+    let wakeVersion = 0;
+
+    const wakeWaiters = () => {
+        for (const wake of [...waiters]) {
+            wake();
+        }
+    };
+
+    const sleep = (ms: number, observedVersion: number) =>
+        new Promise<void>((resolve) => {
+            if (stopped || wakeVersion !== observedVersion) {
+                resolve();
+                return;
+            }
+            let timer: ReturnType<typeof setTimeout>;
+            const wake = () => {
+                clearTimeout(timer);
+                waiters.delete(wake);
+                resolve();
+            };
+            timer = setTimeout(wake, ms);
+            waiters.add(wake);
+        });
 
     const loop = async () => {
         while (!stopped) {
+            const versionBeforeClaim = wakeVersion;
             let processed = false;
             try {
                 const job = await processNextJob(db, options);
@@ -266,17 +306,34 @@ export function startWorker(db: SQL, options: WorkerOptions): { stop: () => void
             } catch (error) {
                 console.error(`[indexer] worker loop error: ${messageOf(error)}`);
             }
-            if (processed && !stopped) {
+            if (stopped) {
+                break;
+            }
+            if (processed) {
+                // Release this slot for the next queued job immediately.
                 continue;
             }
-            await Bun.sleep(pollIntervalMs);
+            await sleep(pollIntervalMs, versionBeforeClaim);
         }
     };
 
-    void loop();
+    const loops = Array.from({ length: concurrency }, () => loop());
     return {
+        wake: () => {
+            if (stopped) {
+                return;
+            }
+            wakeVersion += 1;
+            wakeWaiters();
+        },
         stop: () => {
+            if (stopPromise) {
+                return stopPromise;
+            }
             stopped = true;
+            wakeWaiters();
+            stopPromise = Promise.all(loops).then(() => undefined);
+            return stopPromise;
         },
     };
 }

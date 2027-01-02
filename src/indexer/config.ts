@@ -7,6 +7,8 @@ import { DEFAULT_MAX_NODE_CHARS } from "./structure";
 
 export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_INDEXER_PORT = 3001;
+export const DEFAULT_WORKER_CONCURRENCY = 3;
+export const MAX_WORKER_CONCURRENCY = 8;
 
 const CLIENTS: readonly Clients[] = ["OpenAI", "OpenAICompatible", "Anthropic", "Google", "Meta"];
 const PARSE_MODES: readonly ParseMode[] = ["auto", "fast", "ocr"];
@@ -72,6 +74,10 @@ export function loadIndexerConfig(env: Record<string, string | undefined> = proc
         pollIntervalMs: parseInteger(env.INDEXER_POLL_MS, 1000, "INDEXER_POLL_MS", { min: 1 }),
         maxNodeChars: parseInteger(env.INDEXER_MAX_NODE_CHARS, DEFAULT_MAX_NODE_CHARS, "INDEXER_MAX_NODE_CHARS", {
             min: 200,
+        }),
+        concurrency: parseInteger(env.INDEXER_CONCURRENCY, DEFAULT_WORKER_CONCURRENCY, "INDEXER_CONCURRENCY", {
+            min: 1,
+            max: MAX_WORKER_CONCURRENCY,
         }),
         llm: loadLlmConfig(env),
         ocr: loadOcrConfig(env),

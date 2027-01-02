@@ -47,8 +47,12 @@ export type TreeReviewDecision = {
 
 export type TreeReviewOptions = {
     fallbackTitle?: string;
-    maxNodes?: number;
+    /** Maximum candidates sent in one classification request (larger outlines are split). */
+    maxNodesPerBatch?: number;
+    /** Maximum input characters for review/leveling prompts. */
     maxInputChars?: number;
+    /** Maximum concurrent classification requests (leveling windows run sequentially). */
+    concurrency?: number;
 };
 
 export type TreeReviewResult = {
