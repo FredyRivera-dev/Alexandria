@@ -1,4 +1,4 @@
--- Alexandria — Postgres 18 schema
+-- Alexandria: Postgres 18 schema
 -- Run as the database owner:
 --   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/schema.sql
 --

@@ -2,8 +2,8 @@
 
 The official [OpenAI SDK](https://developers.openai.com/api/docs/sdks/openai) can connect to Alexandria's read-only MCP server in two ways:
 
-1. **Local client-side MCP bridge** — the app calls the MCP server directly and forwards the discovered tools to the OpenAI Responses API as `function` tools. This is the simplest setup for a local Alexandria server.
-2. **Remote MCP tool** — the model calls the MCP server through OpenAI's hosted MCP connector. This requires a public `https://` MCP URL (or a Secure MCP Tunnel for a local server), and is not suitable for `127.0.0.1`.
+1. **Local client-side MCP bridge:** the app calls the MCP server directly and forwards the discovered tools to the OpenAI Responses API as `function` tools. This is the simplest setup for a local Alexandria server.
+2. **Remote MCP tool:** the model calls the MCP server through OpenAI's hosted MCP connector. This requires a public `https://` MCP URL (or a Secure MCP Tunnel for a local server), and is not suitable for `127.0.0.1`.
 
 Both modes use the same [Streamable HTTP](http://127.0.0.1:3002/mcp) endpoint and the same seven read-only tools.
 
@@ -43,7 +43,7 @@ Both modes use the same [Streamable HTTP](http://127.0.0.1:3002/mcp) endpoint an
    go get github.com/openai/openai-go/v3@latest github.com/modelcontextprotocol/go-sdk@latest
    ```
 
-   Set `OPENAI_API_KEY` (and `OPENAI_MODEL` if you want a non-default model). `OPENAI_BASE_URL` can be used only for OpenAI-compatible services — see [OpenAI-compatible providers](openai-compatible.md).
+   Set `OPENAI_API_KEY` (and `OPENAI_MODEL` if you want a non-default model). `OPENAI_BASE_URL` can be used only for OpenAI-compatible services; see [OpenAI-compatible providers](openai-compatible.md).
 
 ## Local client-side MCP bridge
 
@@ -411,7 +411,7 @@ Key points:
 
 ### Remote MCP tool
 
-Use the hosted MCP connector when OpenAI — not your app — should call the server. The minimum requirement is a **public `https://` MCP URL**; `http://127.0.0.1:3002/mcp` is rejected by the OpenAI connector. If the MCP server must stay local, use [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/tools-connectors-mcp) and pass `tunnel_id` instead of `server_url`; or use the local bridge above.
+Use the hosted MCP connector when OpenAI (not your app) should call the server. The minimum requirement is a **public `https://` MCP URL**; `http://127.0.0.1:3002/mcp` is rejected by the OpenAI connector. If the MCP server must stay local, use [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/tools-connectors-mcp) and pass `tunnel_id` instead of `server_url`; or use the local bridge above.
 
 #### TypeScript
 

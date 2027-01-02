@@ -56,8 +56,8 @@ fall back to the existing environment/configuration:
 
 | Flag | Env fallback | Default | Description |
 | ---- | ------------ | ------- | ----------- |
-| `--database-url <url>` | `DATABASE_URL` | — (required) | Postgres owner connection string. |
-| `--model <id>` | `LLM_MODEL` | — (required) | LLM model for the document card (including detected language), optional outline review and node summaries. |
+| `--database-url <url>` | `DATABASE_URL` | (required) | Postgres owner connection string. |
+| `--model <id>` | `LLM_MODEL` | (required) | LLM model for the document card (including detected language), optional outline review and node summaries. |
 | `--client <name>` | `LLM_CLIENT` | `OpenAICompatible` | One of `OpenAI`, `OpenAICompatible`, `Anthropic`, `Google`, `Meta`. |
 | `--base-url <url>` | `LLM_BASE_URL` | unset | LLM API base URL. Required for `OpenAICompatible`. |
 | `--api-key <key>` | `LLM_API_KEY` | unset | LLM API key. Required for `OpenAICompatible`. |
@@ -414,9 +414,9 @@ algorithm.
    the configured LLM in batches (default up to 60 nodes or 30 000 input
    characters per request, with a few batches in flight at once) and asks for one
    action per candidate:
-   - `heading` — a real heading;
-   - `merge_previous` — a fragment of the previous heading's title (split title);
-   - `body` — not a heading; demoted into the previous section's body text.
+   - `heading`: a real heading;
+   - `merge_previous`: a fragment of the previous heading's title (split title);
+   - `body`: not a heading; demoted into the previous section's body text.
    Incidentally, deterministic high-confidence guards override the model and
    keep leaf candidates as `body` when their body continues the preceding
    numbered list (item N follows N-1), or when they are only a short label
@@ -470,7 +470,7 @@ indexer refuses to start without a valid `LLM_MODEL` configuration (see `LLM_*`
 below). The tree review pass above is the only best-effort LLM call.
 
 - **Card**: `generateText` with structured output validated by `cardSchema` from
-  `src/types/docs.ts` — `name` (short title), `summary` (2–4 sentences),
+  `src/types/docs.ts`: `name` (short title), `summary` (2–4 sentences),
   `keywords` (5–10 terms, deduplicated, capped at 20) and `language` (main
   document language). The prompt gets the filename, detected title, up to 40
   outline lines (synthetic chunk nodes are skipped) and the first 6000 characters
@@ -637,7 +637,7 @@ override the matching variable.
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `DATABASE_URL` | — (required) | Postgres owner connection (read/write). Used by the indexer. |
+| `DATABASE_URL` | (required) | Postgres owner connection (read/write). Used by the indexer. |
 | `INDEXER_PORT` | `3001` | HTTP port. |
 | `INDEXER_AUTH_ENABLED` | `false` | Set to `true` to require `Authorization: Bearer <key>` on all API routes except `GET /health`. |
 | `INDEXER_API_KEY` | unset | Incoming API key accepted when auth is enabled (required in that case). Must not contain whitespace. |
@@ -647,7 +647,7 @@ override the matching variable.
 | `INDEXER_CONCURRENCY` | `3` | Number of worker loops (concurrent document jobs) in this process, 1–8. Each job can issue several LLM requests, so raise it with care for provider rate limits. |
 | `INDEXER_POLL_MS` | `1000` | Idle poll interval of each worker loop. |
 | `DOCS_JOB_DIR` | `~/.local/share/alexandria/docsJob` | Local staging directory. `~` is expanded. |
-| `LLM_MODEL` | — (required) | Model id used for document cards (including detected language), outline review and node summaries. |
+| `LLM_MODEL` | (required) | Model id used for document cards (including detected language), outline review and node summaries. |
 | `LLM_CLIENT` | `OpenAICompatible` | One of `OpenAI`, `OpenAICompatible`, `Anthropic`, `Google`, `Meta`. |
 | `LLM_BASE_URL` | unset | Base URL. Required for `OpenAICompatible`. |
 | `LLM_API_KEY` | unset | API key. Required for `OpenAICompatible`; optional/pass-through for the SDK clients. |

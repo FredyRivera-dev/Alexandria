@@ -2,8 +2,8 @@
 
 The official [Anthropic SDK](https://docs.anthropic.com/en/api/references) can connect to Alexandria's read-only MCP server in two ways:
 
-1. **Local client-side MCP bridge** — the app discovers tools with the MCP client and runs them through Anthropic's beta tool runner. This works with a local Alexandria server.
-2. **Remote MCP connector** — the model calls Anthropic's hosted MCP connector with a public `https://` server URL. This requires a deployed HTTPS endpoint and is not suitable for `127.0.0.1` or stdio.
+1. **Local client-side MCP bridge:** the app discovers tools with the MCP client and runs them through Anthropic's beta tool runner. This works with a local Alexandria server.
+2. **Remote MCP connector:** the model calls Anthropic's hosted MCP connector with a public `https://` server URL. This requires a deployed HTTPS endpoint and is not suitable for `127.0.0.1` or stdio.
 
 Both modes expose the same seven read-only tools.
 
@@ -438,7 +438,7 @@ func main() {
 Important connector details:
 
 - Send only one `mcp-client` beta header (`mcp-client-2026-11-21` here). Older headers are still accepted but do not stack them.
-- `authorization_token` is sent as an OAuth Bearer token to the MCP endpoint. Alexandria uses a static key, so set the same `MCP_API_KEY`; do not try to pass arbitrary custom headers — the connector cannot.
+- `authorization_token` is sent as an OAuth Bearer token to the MCP endpoint. Alexandria uses a static key, so set the same `MCP_API_KEY`; do not try to pass arbitrary custom headers; the connector cannot.
 - The connector sends its requests from Anthropic's network. If you enable `--auth-enabled`, enable it on a public HTTPS endpoint behind TLS and set host/origin allowlists (`MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`) to match the hostname the connector uses.
 - The connector only performs tool calls; it does not read resources or prompts, and does not work with stdio servers.
 

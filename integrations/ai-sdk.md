@@ -115,7 +115,7 @@ Key points:
 
 With `mcpClient.tools()` each tool returns the raw MCP `CallToolResult`
 (`content` plus `structuredContent`). To get typed inputs and outputs, pass Zod
-schemas — only the tools you list are exposed:
+schemas; only the tools you list are exposed:
 
 ```ts
 import * as z from "zod";

@@ -7,7 +7,7 @@ import { startIndexer } from "./indexer/index";
 import { loadMcpConfig } from "./mcp/config";
 import { startMcpServer } from "./mcp/index";
 
-const ROOT_HELP = `Alexandria — document indexing and MCP CLI
+const ROOT_HELP = `Alexandria: document indexing and MCP CLI
 
 Usage:
   alexandria <command> [options]

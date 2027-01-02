@@ -59,7 +59,7 @@ CLI flags override environment variables (and `.env`):
 
 | Flag | Env fallback | Default | Description |
 | ---- | ------------ | ------- | ----------- |
-| `--reader-database-url <url>` | `READER_DATABASE_URL` | — (required) | Postgres read-only connection string. |
+| `--reader-database-url <url>` | `READER_DATABASE_URL` | (required) | Postgres read-only connection string. |
 | `--port <port>` | `MCP_PORT` | `3002` | HTTP port. |
 | `--host <host>` | `MCP_HOST` | `127.0.0.1` | Bind address. |
 | `--auth-enabled` | `MCP_AUTH_ENABLED` | `false` | Require `Authorization: Bearer <key>` on every `/mcp` request. |
@@ -298,7 +298,7 @@ through the CLI, flags override the matching variable.
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `READER_DATABASE_URL` | — (required) | Postgres connection for the read-only role created by `db/roles.sql`. |
+| `READER_DATABASE_URL` | (required) | Postgres connection for the read-only role created by `db/roles.sql`. |
 | `MCP_PORT` | `3002` | HTTP port. |
 | `MCP_HOST` | `127.0.0.1` | Bind address. |
 | `MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` | Comma-separated allowed `Host` hostnames (port-agnostic). |

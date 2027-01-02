@@ -737,7 +737,7 @@ function isSuspiciousHeadingTitle(title: string): boolean {
     if (/^(?:page\s+|p\.?\s*)?\d{1,4}$/i.test(value)) {
         return true;
     }
-    if (/^[-–—\d\s|]+$/.test(value)) {
+    if (/^[-–\u2014\d\s|]+$/.test(value)) {
         return true;
     }
     // List enumerations like "1. ..." or "a) ...".
