@@ -1,6 +1,12 @@
+<div align="center">
+
 # Alexandria
 
-Alexandria is a document indexing system and MCP server: it ingests files, builds searchable document trees in PostgreSQL, and exposes them to AI clients through the Model Context Protocol.
+<img src="/image/alexandria.png" width="800"/>
+
+A vectorless document index for reasoning-based search. Alexandria ingests files, builds hierarchical document trees in PostgreSQL, and exposes compact navigation and full-text search tools to AI clients through the Model Context Protocol, without embeddings.
+
+</div>
 
 ## Layout
 
